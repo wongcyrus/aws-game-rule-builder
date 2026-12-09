@@ -59,7 +59,7 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
    - **Cross-Run Pitfall Distillation**: Atomically persists concise generalized rules (`task_lessons.json`) extracted deterministically (`$0`) from validation/CFN/pytest failures and injects them into Generator and Fixer prompts.
    - **Attempt Ledger & Early Abort**: Passes prior failed `(attempt, stage, summary)` ledger entries to the Fixer and aborts retries early (`phase="early_abort"`) when consecutive Fixer attempts produce the exact same normalized failure signature.
    - **Fairness Review Content-Hash Cache**: Caches passing `TaskFairnessReview` results by SHA-256 of `(session.json, instruction.md, setup.cfn.yaml, answer.cfn.yaml, test_05_check.py)` across retries when untouched.
-5. **Token-Expiry & Graceful Stop Protection (`workflow/preflight.py`, `workflow/runner.py`)**: Automatically detects 4-hour AWS Academy `SessionExpiredError` (including explicit deny `policy/voc-cancel-cred`, `ExpiredToken`, `InvalidClientTokenId`) before each iteration, during CFN calls, and in pytest output; stops cleanly via `touch .workflow-stop` or 1st `Ctrl+C`, deleting newly created `aws-game-*` stacks and partial local folders without recording false failures.
+5. **Token-Expiry, Budget Cap (`$50`) & Graceful Stop Protection (`workflow/preflight.py`, `workflow/runner.py`)**: Automatically detects 4-hour AWS Academy `SessionExpiredError` (including explicit deny `policy/voc-cancel-cred`, `ExpiredToken`, `InvalidClientTokenId`), enforces a hard default **`$50.00` USD budget cap** (`--max-cost-usd` / `MAX_COST_USD` using live Price List + static fallback rates before iterations, uncached reviews, and Fixer retries), and supports clean stops via `touch .workflow-stop` or 1st `Ctrl+C`, deleting newly created `aws-game-*` stacks and partial local folders without recording false failures.
 
 ## Key Environment Variables (`.env`)
 
@@ -72,6 +72,7 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 | `STRANDS_REVIEWER_MODEL_ID` / `STRANDS_REVIEWER_MAX_TOKENS` | Isolated Fairness Reviewer model (`us.moonshotai.kimi-k3`, `8192`) |
 | `STRANDS_EMBEDDING_MODEL_ID` | Bedrock embedding model (`amazon.titan-embed-text-v2:0`) |
 | `ENABLE_AWS_KNOWLEDGE_MCP` / `ENABLE_FAIRNESS_REVIEW` / `ENABLE_WRONG_ANSWER_CHECK` | Feature toggles (`true`/`false`) for AWS Knowledge MCP docs, isolated fairness review, and `wrong_answer.cfn.yaml` negative testing |
+| `MAX_COST_USD` | Hard cumulative Bedrock budget cap in USD (defaults to `50.0`, overridable via `--max-cost-usd`; `<= 0` disables) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` | Optional OTLP HTTP collector URL (e.g., `http://localhost:4318` for Jaeger) and service name (`aws-game-rule-builder`) for live Strands span streaming |
 | `AWS_TEST_CONFIG_PATH` | Path to Account B 4-hour session JSON (`awsTestConfig.json`) |
 | `AWS_RULE_TESTS_ROOT`, `AWS_RULE_GAME_NAME`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_UNSUCCESSFUL_ROOT` | External rule repo target directories |

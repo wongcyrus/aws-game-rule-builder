@@ -500,6 +500,54 @@ def _fetch_model_rates_from_pricing(
     )
 
 
+_FALLBACK_MODEL_RATES: tuple[tuple[str, ModelRates], ...] = (
+    (
+        "nova-2-lite",
+        ModelRates(
+            input_per_1m=0.33,
+            output_per_1m=2.75,
+            cache_read_per_1m=0.0825,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "qwen3-coder-next",
+        ModelRates(
+            input_per_1m=0.50,
+            output_per_1m=1.20,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "kimi-k3",
+        ModelRates(
+            input_per_1m=3.30,
+            output_per_1m=16.50,
+            cache_read_per_1m=0.33,
+            cache_write_per_1m=4.125,
+            source="fallback-static",
+        ),
+    ),
+)
+
+
+def merge_fallback_rates(
+    price_table: dict[str, ModelRates],
+    model_ids: list[str] | tuple[str, ...],
+) -> dict[str, ModelRates]:
+    """Ensure known Bedrock models have fallback rates for budget enforcement if Pricing API failed."""
+    merged = dict(price_table)
+    for model_id in model_ids:
+        if not model_id or model_id in merged:
+            continue
+        lower = model_id.lower()
+        for needle, fallback in _FALLBACK_MODEL_RATES:
+            if needle in lower:
+                merged[model_id] = fallback
+                break
+    return merged
+
+
 def load_bedrock_price_table(
     model_ids: list[str] | tuple[str, ...],
     *,
@@ -604,6 +652,13 @@ class UsageTracker:
         )
         self.records.append(rec)
         return rec
+
+    def priced_usd_subtotal(self) -> float:
+        """Return cumulative estimated USD across all recorded calls in this tracker."""
+        return round(
+            sum(rec.estimated_usd for rec in self.records if rec.estimated_usd is not None),
+            6,
+        )
 
     def summary(self) -> dict[str, Any]:
         """Aggregate token usage, calls, priced subtotal, and unpriced models."""

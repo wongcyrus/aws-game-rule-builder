@@ -11,9 +11,15 @@ from agents.aws_task_validator import validate_cfn_local, validate_task_local
 from agents.config import Paths
 from agents.task_lessons import TaskLessonsMemory, distill_lessons_from_failure
 from workflow import runner
-from workflow.models import InitialWorkflowState, SessionExpiredError, TestResult, ValidationResult
+from workflow.models import (
+    BudgetExceededError,
+    InitialWorkflowState,
+    SessionExpiredError,
+    TestResult,
+    ValidationResult,
+)
 from workflow.preflight import AwsPreflightInfo, is_expired_token_error, run_aws_preflight_check
-from workflow.telemetry import extract_detailed_usage
+from workflow.telemetry import UsageTracker, extract_detailed_usage, merge_fallback_rates
 
 
 def _preflight() -> AwsPreflightInfo:
@@ -279,3 +285,62 @@ def test_fairness_cache_hit_and_early_abort_on_repeated_signature(tmp_path: Path
     assert "Attempt 1 [cfn]" in fix_prompt
     assert not task_dir.exists()
     assert (paths.unsuccessful_game_root / "901_apigw_test").exists()
+
+
+def test_budget_stopping_rule_defaults_to_50_usd_and_halts_before_next_llm_call(
+    tmp_path: Path, monkeypatch
+):
+    cfg = runner.parse_args([])
+    assert cfg.max_cost_usd == 50.0
+    assert runner.parse_args(["--max-cost-usd", "25"]).max_cost_usd == 25.0
+
+    rates = merge_fallback_rates({}, ["qwen.qwen3-coder-next", "us.moonshotai.kimi-k3"])
+    assert rates["us.moonshotai.kimi-k3"].output_per_1m == 16.50
+    tracker = UsageTracker(price_per_million=rates)
+
+    paths = _patch_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
+    monkeypatch.setattr(
+        runner,
+        "validate_task_directory",
+        lambda tid, tdir: ValidationResult(
+            is_valid=True, reason="ok", task_id=tid, task_directory=str(tdir)
+        ),
+    )
+
+    latest = SimpleNamespace(
+        usage={"inputTokens": 1_000_000, "outputTokens": 100_000, "totalTokens": 1_100_000},
+        cycles=[object()],
+    )
+    gen = MagicMock(
+        return_value=SimpleNamespace(
+            metrics=SimpleNamespace(latest_agent_invocation=latest, cycle_count=1)
+        )
+    )
+    fixer = MagicMock()
+    reviewer = MagicMock()
+    state = InitialWorkflowState(
+        target_topic="SQS",
+        concept_description="Queues",
+        difficulty="BEGINNER",
+        objective="Create queue",
+        task_id="902_budget_stop",
+        task_directory=str(paths.game_root / "902_budget_stop"),
+        max_retries=3,
+        iteration_number=1,
+        workflow_started_at="2026-12-10T00:00:00Z",
+    )
+
+    with pytest.raises(BudgetExceededError, match="max budget \\$50.00"):
+        runner.run_single_task_workflow(
+            state,
+            generator_agent=gen,
+            fixer_agent=fixer,
+            preflight_info=_preflight(),
+            reviewer_agent=reviewer,
+            usage_tracker=tracker,
+            max_cost_usd=50.0,
+            prior_workflow_usd=49.5,
+        )
+    reviewer.assert_not_called()
+    fixer.assert_not_called()

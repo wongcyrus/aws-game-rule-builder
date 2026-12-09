@@ -5,12 +5,13 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import shutil
 import signal
 from threading import current_thread, main_thread
-from typing import Any
+from typing import Any, Callable
 
 from strands.telemetry.metrics import EventLoopMetrics
 
@@ -38,6 +39,7 @@ from agents.task_lessons import TaskLessonsMemory
 from workflow.cfn_lifecycle import delete_cfn_stack, list_active_game_stacks
 from workflow.idea_generator import generate_task_idea
 from workflow.models import (
+    BudgetExceededError,
     CombinedValidationResult,
     InitialWorkflowState,
     SessionExpiredError,
@@ -57,11 +59,23 @@ from workflow.telemetry import (
     UsageTracker,
     flush_strands_telemetry,
     load_bedrock_price_table,
+    merge_fallback_rates,
     setup_strands_telemetry,
     workflow_span,
 )
 
 logger = logging.getLogger(__name__)
+DEFAULT_MAX_COST_USD = 50.0
+
+
+def _default_max_cost_usd() -> float:
+    raw = os.getenv("MAX_COST_USD", "").strip()
+    if not raw:
+        return DEFAULT_MAX_COST_USD
+    try:
+        return float(raw)
+    except ValueError:
+        return DEFAULT_MAX_COST_USD
 
 INTERRUPTED_TASK_ARTIFACT_GLOBS = (
     "*.gen.yaml",
@@ -78,6 +92,7 @@ class WorkflowRuntimeConfig:
     max_retries: int = 3
     stop_file: str | None = ".workflow-stop"
     pytest_timeout_seconds: int = 600
+    max_cost_usd: float = DEFAULT_MAX_COST_USD
 
 
 class GracefulStopController:
@@ -396,6 +411,24 @@ _STAGE_GUIDANCE = {
 }
 
 
+def _check_budget_limit(
+    *,
+    prior_workflow_usd: float,
+    usage_tracker: UsageTracker | None,
+    max_cost_usd: float | None,
+    stage: str,
+) -> float:
+    """Return cumulative USD spent so far; raise BudgetExceededError if cap is reached."""
+    task_usd = usage_tracker.priced_usd_subtotal() if usage_tracker is not None else 0.0
+    total_usd = round(prior_workflow_usd + task_usd, 6)
+    if max_cost_usd is not None and max_cost_usd > 0 and total_usd >= max_cost_usd:
+        raise BudgetExceededError(
+            f"Cost limit reached during {stage}: estimated spend ${total_usd:.4f} USD "
+            f">= max budget ${max_cost_usd:.2f} USD."
+        )
+    return total_usd
+
+
 def run_single_task_workflow(
     state: InitialWorkflowState,
     *,
@@ -408,6 +441,8 @@ def run_single_task_workflow(
     usage_tracker: UsageTracker | None = None,
     live_tracer: LiveProgressTracer | None = None,
     lessons_memory: TaskLessonsMemory | None = None,
+    max_cost_usd: float | None = None,
+    prior_workflow_usd: float = 0.0,
 ) -> CombinedValidationResult:
     """Execute generate -> validate -> fairness_review -> pytest -> skip_answer -> wrong_answer -> fix loop."""
     task_dir = Path(state.task_directory)
@@ -501,6 +536,12 @@ def run_single_task_workflow(
                     review = last_passed_review[1]
                     review_reason = f"Cached fairness review pass: {review.summary}"
                 else:
+                    _check_budget_limit(
+                        prior_workflow_usd=prior_workflow_usd,
+                        usage_tracker=usage_tracker,
+                        max_cost_usd=max_cost_usd,
+                        stage="before fairness_review",
+                    )
                     _reset_agent_hooks(reviewer_agent, clear_history=True)
                     with workflow_span("phase.fairness_review", {"task.id": state.task_id, "phase.attempt": attempt_num}):
                         review, review_raw = review_task_fairness(reviewer_agent, task_dir)
@@ -717,6 +758,12 @@ def run_single_task_workflow(
                     _move_to_unsuccessful(task_dir)
                 return combined
 
+            _check_budget_limit(
+                prior_workflow_usd=prior_workflow_usd,
+                usage_tracker=usage_tracker,
+                max_cost_usd=max_cost_usd,
+                stage=f"before fix attempt {attempt + 1}",
+            )
             attempt += 1
             guidance = _STAGE_GUIDANCE.get(stage, _STAGE_GUIDANCE["general"])
             ledger_block = _format_attempt_ledger(attempt_ledger)
@@ -777,13 +824,14 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
         max_iterations=cfg.iterations,
     )
     live_tracer.emit("workflow_start", phase="startup", reason="Workflow initialized")
+    model_ids = [
+        STRANDS_CONFIG.idea_model_id,
+        STRANDS_CONFIG.generator_model_id,
+        STRANDS_CONFIG.fixer_model_id,
+        STRANDS_CONFIG.reviewer_model_id,
+    ]
     price_table = load_bedrock_price_table(
-        [
-            STRANDS_CONFIG.idea_model_id,
-            STRANDS_CONFIG.generator_model_id,
-            STRANDS_CONFIG.fixer_model_id,
-            STRANDS_CONFIG.reviewer_model_id,
-        ],
+        model_ids,
         region=STRANDS_CONFIG.region_name,
         boto_session=STRANDS_CONFIG.create_boto_session(),
     )
@@ -793,6 +841,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
             len(price_table),
             ", ".join(sorted(price_table)),
         )
+    price_table = merge_fallback_rates(price_table, model_ids)
     idea_memory: TaskIdeasMemory = load_or_rebuild_memory()
     lessons_memory = TaskLessonsMemory(idea_memory.memory_file.parent / "task_lessons.json")
     embedder = BedrockEmbedder()
@@ -800,6 +849,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
 
     end_status = "completed"
     end_reason = "Reached max iterations"
+    cumulative_cost_usd = 0.0
     with GracefulStopController(cfg.stop_file) as stop_ctrl:
         mcp_client = create_filesystem_mcp_client()
         with mcp_client:
@@ -821,6 +871,19 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                         logger.info("Stop requested before iteration %d; exiting.", iteration)
                         end_status = "stopped"
                         end_reason = "Graceful stop requested"
+                        break
+                    if cfg.max_cost_usd > 0 and cumulative_cost_usd >= cfg.max_cost_usd:
+                        logger.warning(
+                            "Budget cap reached before iteration %d ($%.4f >= $%.2f); exiting.",
+                            iteration,
+                            cumulative_cost_usd,
+                            cfg.max_cost_usd,
+                        )
+                        end_status = "budget_exceeded"
+                        end_reason = (
+                            f"Cost limit reached: estimated spend ${cumulative_cost_usd:.4f} USD "
+                            f">= max budget ${cfg.max_cost_usd:.2f} USD."
+                        )
                         break
 
                     usage_tracker = UsageTracker(price_per_million=price_table)
@@ -865,6 +928,18 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                             for rec in usage_tracker.records:
                                 if rec.role == "idea":
                                     _emit_usage_event(live_tracer, rec)
+                            _check_budget_limit(
+                                prior_workflow_usd=cumulative_cost_usd,
+                                usage_tracker=usage_tracker,
+                                max_cost_usd=cfg.max_cost_usd,
+                                stage="after idea generation",
+                            )
+                        except BudgetExceededError as exc:
+                            logger.warning("Cost limit reached before task generation: %s", exc)
+                            cumulative_cost_usd += usage_tracker.priced_usd_subtotal()
+                            end_status = "budget_exceeded"
+                            end_reason = str(exc)
+                            break
                         except SessionExpiredError as exc:
                             logger.error("AWS Academy 4-hour session expired: %s", exc)
                             end_status = "session_expired"
@@ -911,6 +986,12 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 usage_tracker=usage_tracker,
                                 live_tracer=live_tracer,
                                 lessons_memory=lessons_memory,
+                                max_cost_usd=cfg.max_cost_usd,
+                                prior_workflow_usd=cumulative_cost_usd,
+                            )
+                            cumulative_cost_usd = round(
+                                cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                6,
                             )
                             logger.info(
                                 "Iteration %d Bedrock usage summary: %s",
@@ -971,14 +1052,23 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 phase="quarantined",
                                 reason=str(exc)[:200],
                             )
-                        except (WorkflowStopRequested, SessionExpiredError) as exc:
+                        except (WorkflowStopRequested, SessionExpiredError, BudgetExceededError) as exc:
                             logger.warning("Iteration %d interrupted: %s", iteration, exc)
+                            cumulative_cost_usd = round(
+                                cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                6,
+                            )
                             _cleanup_new_game_stacks(pre_stacks)
                             _cleanup_interrupted_local_artifacts(
                                 task_dir, task_dir_preexisting=task_dir_preexisting
                             )
                             idea_memory.remove_concept(concept.concept)
-                            end_status = "session_expired" if isinstance(exc, SessionExpiredError) else "stopped"
+                            if isinstance(exc, BudgetExceededError):
+                                end_status = "budget_exceeded"
+                            elif isinstance(exc, SessionExpiredError):
+                                end_status = "session_expired"
+                            else:
+                                end_status = "stopped"
                             end_reason = str(exc)
                             break
 
@@ -992,10 +1082,12 @@ def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:
     parser.add_argument("--max-retries", type=int, default=3)
     parser.add_argument("--stop-file", type=str, default=".workflow-stop")
     parser.add_argument("--pytest-timeout", type=int, default=600)
+    parser.add_argument("--max-cost-usd", type=float, default=_default_max_cost_usd())
     args = parser.parse_args(argv)
     return WorkflowRuntimeConfig(
         iterations=args.iterations,
         max_retries=args.max_retries,
         stop_file=args.stop_file,
         pytest_timeout_seconds=args.pytest_timeout,
+        max_cost_usd=args.max_cost_usd,
     )

@@ -30,6 +30,10 @@ class SessionExpiredError(Exception):
     """Raised when the 4-hour AWS Academy session token has expired or is invalid."""
 
 
+class BudgetExceededError(Exception):
+    """Raised when estimated cumulative Bedrock cost meets or exceeds the USD limit."""
+
+
 @dataclass
 class CombinedValidationResult:
     """Combined validation and test results for decision making."""
