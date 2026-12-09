@@ -1,6 +1,7 @@
 # AWS Strands & MCP
 strands-agents>=1.0.0
 mcp>=1.0.0
+opentelemetry-exporter-otlp-proto-http>=1.30.0
 
 # AWS & CloudFormation
 boto3>=1.35.0
