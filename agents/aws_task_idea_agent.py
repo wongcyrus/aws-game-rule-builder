@@ -1,0 +1,188 @@
+"""AWS Task Idea Generator Agent with Memory (AWS Strands)."""
+from dataclasses import dataclass, field
+import json
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel, Field
+from strands import Agent, tool
+
+from agents.academy_policy import format_concise_policy_prompt
+from agents.config import PATHS, STRANDS_CONFIG
+from agents.logging_middleware import LoggingToolHooks
+from agents.task_dedup import extract_cfn_fingerprint
+
+
+class TaskVariation(BaseModel):
+    """A single AWS task variation at a specific difficulty level."""
+
+    task_id: str = Field(description="Task ID in format XXX_concept_name (e.g., 010_sqs_basic)")
+    difficulty: str = Field(description="Difficulty level: BEGINNER, INTERMEDIATE, or ADVANCED")
+    title: str = Field(description="Descriptive title for the task")
+    objective: str = Field(description="What students will learn")
+    key_skills: list[str] = Field(description="List of skills students will acquire")
+    estimated_time: int = Field(description="Estimated completion time in minutes")
+
+
+class AwsTaskConcept(BaseModel):
+    """Complete AWS CloudFormation task concept with multiple difficulty variations."""
+
+    concept: str = Field(description="Core AWS service/concept name")
+    tags: list[str] = Field(description="Relevant tags (e.g., vpc, sqs, sns, s3, dynamodb, lambda)")
+    description: str = Field(description="General description of the concept")
+    variations: list[TaskVariation] = Field(
+        description="Three variations: BEGINNER, INTERMEDIATE, ADVANCED"
+    )
+
+
+IDEA_AGENT_INSTRUCTIONS = (
+    "You are an AWS CloudFormation task idea generator that creates detailed learning concepts "
+    "with three difficulty variations (BEGINNER, INTERMEDIATE, ADVANCED) for an AWS Academy Learner Lab game.\n\n"
+    + format_concise_policy_prompt()
+    + "\n=== YOUR TASK ===\n"
+    "1. Choose ONE AWS concept not yet covered (check context for existing/failed concepts).\n"
+    "2. Generate exactly 3 variations: BEGINNER, INTERMEDIATE, ADVANCED.\n"
+    "3. Use 3-digit task IDs (001-999) in format: XXX_concept_level (e.g., 010_sqs_dlq_basic).\n"
+    "4. Each variation must build progressively in complexity and be verifiable in Python via boto3.\n"
+)
+
+
+_last_saved_concept: AwsTaskConcept | None = None
+
+
+def clear_last_saved_concept() -> None:
+    global _last_saved_concept
+    _last_saved_concept = None
+
+
+def get_last_saved_concept() -> AwsTaskConcept | None:
+    return _last_saved_concept
+
+
+@tool
+def save_aws_task_concept(
+    concept: str,
+    tags: list[str],
+    description: str,
+    variations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Save an AWS task concept with 3 difficulty variations."""
+    global _last_saved_concept
+    parsed = AwsTaskConcept(
+        concept=concept,
+        tags=tags,
+        description=description,
+        variations=[TaskVariation(**v) for v in variations],
+    )
+    _last_saved_concept = parsed
+    return {"status": "saved", "concept": parsed.concept, "variation_count": len(parsed.variations)}
+
+
+@dataclass
+class TaskIdeasMemory:
+    """Persists generated and failed AWS task concepts across sessions."""
+
+    memory_file: Path = field(
+        default_factory=lambda: PATHS.game_root / "task_ideas_memory.json"
+    )
+    generated_ideas: dict[str, dict[str, Any]] = field(default_factory=dict)
+    failed_ideas: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+    def load(self) -> None:
+        if not self.memory_file.exists():
+            return
+        data = json.loads(self.memory_file.read_text(encoding="utf-8"))
+        self.generated_ideas = dict(data.get("generated_ideas", {}))
+        self.failed_ideas = dict(data.get("failed_ideas", {}))
+
+    def save(self) -> None:
+        self.memory_file.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "generated_ideas": self.generated_ideas,
+            "failed_ideas": self.failed_ideas,
+        }
+        self.memory_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def record_success(
+        self,
+        concept: AwsTaskConcept,
+        *,
+        task_dir: Path | None = None,
+        cfn_resource_types: list[str] | None = None,
+        aws_services: list[str] | None = None,
+    ) -> None:
+        entry = concept.model_dump()
+        extracted_types: list[str] = []
+        extracted_services: list[str] = []
+        if task_dir is not None and task_dir.is_dir():
+            extracted_types, extracted_services = extract_cfn_fingerprint(task_dir)
+        res_types = cfn_resource_types if cfn_resource_types is not None else extracted_types
+        svcs = aws_services if aws_services is not None else extracted_services
+        if res_types:
+            entry["cfn_resource_types"] = list(res_types)
+        if svcs:
+            entry["aws_services"] = list(svcs)
+        self.generated_ideas[concept.concept] = entry
+        self.failed_ideas.pop(concept.concept, None)
+        self.save()
+
+    def record_failure(
+        self,
+        concept_name: str,
+        reason: str,
+        *,
+        permanent: bool = False,
+        concept: AwsTaskConcept | None = None,
+    ) -> None:
+        entry: dict[str, Any] = {
+            "concept": concept_name,
+            "reason": reason,
+            "permanent": permanent,
+        }
+        if concept is not None:
+            entry["tags"] = list(concept.tags)
+            entry["description"] = concept.description
+            entry["variations"] = [v.model_dump() for v in concept.variations]
+        self.failed_ideas[concept_name] = entry
+        self.save()
+
+    def all_used_task_ids(self) -> set[str]:
+        """Collect all variation task_ids recorded across generated and failed ideas."""
+        used: set[str] = set()
+        for store in (self.generated_ideas, self.failed_ideas):
+            for entry in store.values():
+                if not isinstance(entry, dict):
+                    continue
+                for var in entry.get("variations") or []:
+                    if isinstance(var, dict) and var.get("task_id"):
+                        used.add(str(var["task_id"]))
+        return used
+
+    def remove_concept(self, concept_name: str) -> None:
+        self.generated_ideas.pop(concept_name, None)
+        self.failed_ideas.pop(concept_name, None)
+        self.save()
+
+
+def create_idea_agent(
+    tools: list[Any] | None = None,
+    model: Any | None = None,
+    hooks: LoggingToolHooks | None = None,
+) -> Agent:
+    """Create the AWS Strands task idea generator agent (Account A Bedrock)."""
+    resolved_model = model or STRANDS_CONFIG.create_model_for_role("idea")
+    tool_hooks = hooks or LoggingToolHooks()
+    agent_tools: list[Any] = [save_aws_task_concept]
+    if tools:
+        agent_tools.extend(tools)
+
+    agent = Agent(
+        name="AwsTaskIdeaAgent",
+        model=resolved_model,
+        system_prompt=IDEA_AGENT_INSTRUCTIONS,
+        tools=agent_tools,
+        structured_output_model=AwsTaskConcept,
+        hooks=[tool_hooks],
+    )
+    agent.tool_hooks = tool_hooks  # type: ignore[attr-defined]
+    return agent

@@ -1,0 +1,112 @@
+"""Strands hook provider for logging tool invocations and guarding against tool loops."""
+from collections import Counter
+import json
+import logging
+from typing import Any
+
+from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
+
+
+def _truncate(value: Any, limit: int = 300) -> str:
+    text = repr(value)
+    if len(text) <= limit:
+        return text
+    return f"{text[:limit]}... ({len(text)} chars)"
+
+
+def _is_noop_edit_file(tool_name: str, tool_input: dict[str, Any]) -> bool:
+    if tool_name != "edit_file":
+        return False
+    edits = tool_input.get("edits")
+    if not isinstance(edits, list) or not edits:
+        return False
+    return all(
+        isinstance(e, dict)
+        and e.get("oldText") is not None
+        and e.get("oldText") == e.get("newText")
+        for e in edits
+    )
+
+
+class LoggingToolHooks(HookProvider):
+    """Hook provider that logs tool invocations and prevents infinite/no-op tool loops."""
+
+    def __init__(
+        self,
+        logger: logging.Logger | None = None,
+        *,
+        max_tool_calls: int = 25,
+        max_identical_calls: int = 2,
+    ) -> None:
+        self.logger = logger or logging.getLogger(__name__)
+        self.max_tool_calls = max_tool_calls
+        self.max_identical_calls = max_identical_calls
+        self._call_count = 0
+        self._signature_counts: Counter[tuple[str, str]] = Counter()
+
+    def reset_turn_counters(self) -> None:
+        """Reset per-turn tool invocation counters before an agent run."""
+        self._call_count = 0
+        self._signature_counts.clear()
+
+    def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
+        registry.add_callback(BeforeToolCallEvent, self.on_before_tool_call)
+        registry.add_callback(AfterToolCallEvent, self.on_after_tool_call)
+
+    def on_before_tool_call(self, event: BeforeToolCallEvent) -> None:
+        tool_name = str(event.tool_use.get("name", "<unknown>"))
+        tool_input = event.tool_use.get("input", {})
+        if not isinstance(tool_input, dict):
+            tool_input = {"raw": tool_input}
+
+        self._call_count += 1
+        if self._call_count > self.max_tool_calls:
+            event.cancel_tool = (
+                f"Tool call limit ({self.max_tool_calls}) reached. "
+                "Stop calling tools and return your summary."
+            )
+            self.logger.warning("[TOOL GUARD] %s blocked: max_tool_calls exceeded", tool_name)
+            return
+
+        if _is_noop_edit_file(tool_name, tool_input):
+            event.cancel_tool = (
+                "No-op edit_file blocked (oldText == newText). "
+                "Use write_file with the complete updated file content instead."
+            )
+            self.logger.warning("[TOOL GUARD] %s blocked: no-op edit_file", tool_name)
+            return
+
+        sig = (tool_name, json.dumps(tool_input, sort_keys=True, default=str))
+        self._signature_counts[sig] += 1
+        if self._signature_counts[sig] > self.max_identical_calls:
+            event.cancel_tool = (
+                "Repeated identical tool call blocked. Change your approach or finish."
+            )
+            self.logger.warning("[TOOL GUARD] %s blocked: repeated identical call", tool_name)
+            return
+
+        self.logger.info("[TOOL START] %s input=%s", tool_name, _truncate(tool_input))
+
+    def on_after_tool_call(self, event: AfterToolCallEvent) -> None:
+        tool_name = event.tool_use.get("name", "<unknown>")
+        duration_str = f"{event.duration:.3f}s" if event.duration is not None else "n/a"
+        if event.exception is not None:
+            self.logger.error(
+                "[TOOL ERROR] %s duration=%s error=%s",
+                tool_name,
+                duration_str,
+                event.exception,
+                exc_info=event.exception,
+            )
+            return
+        if event.cancel_message is not None:
+            self.logger.warning(
+                "[TOOL CANCELLED] %s reason=%s", tool_name, event.cancel_message
+            )
+            return
+        self.logger.info(
+            "[TOOL END] %s duration=%s result=%s",
+            tool_name,
+            duration_str,
+            _truncate(event.result),
+        )

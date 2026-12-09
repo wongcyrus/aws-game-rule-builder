@@ -1,0 +1,14 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.env
+awsTestConfig.json
+.workflow-stop
+reports/
+environment_failed/
+*.gen.yaml
+test_result.txt
+no_answer_test_result.txt
+task_embeddings.json

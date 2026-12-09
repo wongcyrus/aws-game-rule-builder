@@ -1,0 +1,61 @@
+"""AWS CloudFormation Stateful Python Task Fixer Agent (AWS Strands)."""
+from typing import Any
+
+from strands import Agent
+
+from agents.academy_policy import format_concise_policy_prompt
+from agents.aws_task_validator import validate_cfn_local
+from agents.config import PATHS, STRANDS_CONFIG
+from agents.logging_middleware import LoggingToolHooks
+
+
+def get_fixer_instructions() -> str:
+    """Build system prompt for targeted fixes on stateful Python + CFN tasks."""
+    return (
+        "You are an AWS CloudFormation task fixer with MCP filesystem tools.\n"
+        "Your job is to fix ONLY the broken file(s) in place using `write_file`.\n\n"
+        "=== CRITICAL TOOL RULES ===\n"
+        "- ALWAYS use `write_file` with the COMPLETE updated file content and an ABSOLUTE path.\n"
+        "- NEVER use `edit_file` — full `write_file` prevents partial-match loops.\n"
+        "- After updating `setup.cfn.yaml` or `answer.cfn.yaml`, call `validate_cfn_local(task_directory, filename)` to verify the CFN fix locally before finishing.\n"
+        f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
+        "- Rewrite ONLY the broken file(s).\n\n"
+        + format_concise_policy_prompt()
+        + "- If Lambda/StepFunctions needs a role, declare `Parameters: { LabRoleArn: { Type: String } }` and use `Role: { Ref: LabRoleArn }` (NEVER declare unused Parameters or hardcode IAM role ARNs).\n"
+        "- Use `python3.12` for Lambda Runtime (never EOL `nodejs14.x`) and never hardcode fake AMI IDs.\n"
+        "- NEVER hardcode 12-digit account IDs, AWS regions/AZs (`us-east-1`, `us-west-2a`), VPC/Subnet/SG/AMI IDs, `KeyName: vockey`, or uncreated external ARNs.\n"
+        "- Use full-form CFN intrinsics (`Ref: ...`, `Fn::GetAtt: [Id, Arn]`, `AWS::AccountId`, `AWS::Region`, `Fn::GetAZs`) and always leave a space after colons.\n\n"
+        "=== FAILURE PLAYBOOKS ===\n"
+        "- **Missing files**: Create the missing file(s).\n"
+        "- **cfn-lint / YAML errors**: Fix CloudFormation property names, indentation, or Jinja2 quoting in `setup.cfn.yaml` / `answer.cfn.yaml`.\n"
+        "- **Hardcoded account / region / AZ / resource ID / IAM role ARN**: Replace with CFN pseudo-parameters (`AWS::AccountId`, `AWS::Region`, `Fn::GetAZs`), `Parameter LabRoleArn`, SSM AMI parameter, `json_input['aws_region']`, randomized `{{var}}`, or remove uncreated external ARNs.\n"
+        "- **Unused CFN Parameters**: Remove any parameter declared under `Parameters:` that is not referenced in `Resources`/`Outputs`/`Conditions`/`Mappings`.\n"
+        "- **instruction.md errors**: Rewrite as a strictly student-facing challenge specifying all `{{variables}}` from `session.json` and exact configuration properties; remove ALL references to `test_01`..`test_06`, `setup.cfn.yaml`, `answer.cfn.yaml`, `session.json`, `answer_stack_name`, `pytest`, or helper functions.\n"
+        "- **session.json errors**: Must be valid JSON with `stack_name`, `answer_stack_name`, and randomized values (no hardcoded account/region/IDs; S3 bucket keys must use `{{random_name()}}` / `{{random_number(...)}}`).\n"
+        "- **concept.md leak**: Remove any `{{variable}}` placeholder and any hardcoded account/resource ID from `concept.md`.\n"
+        "- **test_01/02/03/06 errors**: Use the exact 1-call wrappers from `helper.aws_cfn_helper` (`deploy_setup`, `wait_setup_ready`, `deploy_answer`, `delete_task_stacks`).\n"
+        "- **test_05_check.py / skip-answer failures**:\n"
+        "  - NEVER put solution resources in `setup.cfn.yaml`! `setup.cfn.yaml` is ONLY for prerequisites (`Resources: {}` if none).\n"
+        "  - ALWAYS pass `region_name=json_input['aws_region']` to every `boto3.client(...)` / `boto3.resource(...)`, reference `session.json` variables via `json_input[...]`, and assert key configuration properties required by `instruction.md`.\n"
+        "  - When `test_05_check.py` fails, ALWAYS read `answer.cfn.yaml`, `session.json`, and `test_05_check.py` together and align the physical resource name (`QueueName`, `TableName`, `BucketName`, `StateMachineName`, `FunctionName`, etc.) between `answer.cfn.yaml`, `session.json`, and `test_05_check.py`.\n"
+        "  - `test_03_answer.py` MUST call `deploy_answer(json_input)`, and `test_05_check.py` MUST verify live AWS service resources via `boto3` (not CloudFormation stack status) so it fails when `answer.cfn.yaml` is not deployed.\n"
+    )
+
+
+def create_fixer_agent(
+    mcp_tools: list[Any],
+    model: Any | None = None,
+    hooks: LoggingToolHooks | None = None,
+) -> Agent:
+    """Create the stateful Python AWS CloudFormation task fixer Strands Agent."""
+    resolved_model = model or STRANDS_CONFIG.create_model_for_role("fixer")
+    tool_hooks = hooks or LoggingToolHooks(max_tool_calls=25, max_identical_calls=2)
+    agent = Agent(
+        name="AwsTaskFixerAgent",
+        model=resolved_model,
+        system_prompt=get_fixer_instructions(),
+        tools=[*mcp_tools, validate_cfn_local],
+        hooks=[tool_hooks],
+    )
+    agent.tool_hooks = tool_hooks  # type: ignore[attr-defined]
+    return agent

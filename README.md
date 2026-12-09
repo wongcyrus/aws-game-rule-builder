@@ -1,0 +1,79 @@
+# AWS Game Rule Builder
+
+Multi-agent **pure-Python stateful AWS CloudFormation game rule builder** powered by **AWS Strands (`strands-agents`)**, **Amazon Bedrock**, and **Model Context Protocol (MCP)**, following the stateful grader phase pattern (`setup` → `ready` → `answer` → `check` → `cleanup`).
+
+## 3-Repository Split (Security Boundary)
+
+Generated rules and CloudFormation solution templates (`answer.cfn.yaml`) are **never stored inside this builder repository** so students cannot read answers on GitHub:
+
+1. **`aws-game-rule-builder`** *(this repo)*: Strands AI agents, CFN/portability/Academy validator, Titan V2 deduplication engine, `pytest` runner, and workflow orchestrator.
+2. **`aws-game-rule-sample`** *(public)*: Self-contained `conftest.py`, `helper/aws_cfn_helper.py`, offline `static_tests/test_cfn_static.py`, and reference task `tests/sample/001_sqs_queue_basic/`.
+3. **`aws-game-rule-private`** *(private)*: Live generated assignment tasks (`tests/game01/`), `task_ideas_memory.json`, `unsuccessful/game01/`, and offline `static_tests/test_cfn_static.py`.
+
+Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_GAME_NAME`, and `AWS_RULE_UNSUCCESSFUL_ROOT`.
+
+## Dual-Account & Role-Based Bedrock Models
+
+1. **Account A — Generator / AI Account (`STRANDS_AWS_*`)**: Runs Bedrock inference on your host profile with per-role models:
+   - **Idea Agent (`STRANDS_IDEA_MODEL_ID`)**: `us.amazon.nova-2-lite-v1:0` (`4096` max tokens) — structured concept JSON (`AwsTaskConcept`).
+   - **Generator Agent (`STRANDS_GENERATOR_MODEL_ID`)**: `qwen.qwen3-coder-next` (`8192` max tokens) — multi-file CFN, Markdown, and `boto3` test authoring.
+   - **Fixer Agent (`STRANDS_FIXER_MODEL_ID`)**: `us.moonshotai.kimi-k3` (`12000` max tokens; `temperature` is automatically omitted as required by Bedrock Converse for Kimi K3) — targeted diagnosis and patching.
+   - **Embeddings (`STRANDS_EMBEDDING_MODEL_ID`)**: `amazon.titan-embed-text-v2:0` (512 dimensions, normalized) — semantic similarity deduplication.
+2. **Account B — Verification Account (`AWS_TEST_CONFIG_PATH` / `ACADEMY_AWS_*`)**: Isolated 4-hour AWS Academy Learner Lab session credentials for preflight checks, CFN stack deploy/cleanup, and live `pytest` + `SKIP_ANSWER_TESTS=True` negative proof. For non-Academy AWS accounts, set `LAB_ROLE_ARN` or `AWS_GAME_ROLE_ARN` to override the default `arn:aws:iam::<account_id>:role/LabRole`.
+
+## Validation, Portability & Learner Lab Guardrails
+
+- **Local Static CFN Validation**:
+  - Multi-region `cfn-lint` (`us-east-1`, `us-west-2`), 51,200-byte inline `TemplateBody` limit, YAML/Jinja2 syntax checks, and unused CFN `Parameters` detection.
+  - Both Generator and Fixer agents have the `@tool validate_cfn_local` tool to self-check `setup.cfn.yaml` / `answer.cfn.yaml` before finishing a turn.
+- **Zero-Hardcoding & Multi-Account Portability**:
+  - Account B ID, region, and `LabRole` ARN are never passed into generation prompts.
+  - Static validator blocks hardcoded 12-digit account IDs, region/AZ names (`us-east-1`, `us-west-2a`), resource IDs (`ami-...`, `vpc-...`, `subnet-...`, `sg-...`), `KeyName: vockey`, literal IAM role ARNs, and non-randomized S3 `BucketName`s.
+- **Student-Quality Enforcement (`agents/aws_task_validator.py`)**:
+  - `instruction.md` must be student-facing (blocks internal harness filenames/helpers such as `test_01..06`, `setup.cfn.yaml`, `answer.cfn.yaml`, `session.json`, `answer_stack_name`, `pytest`) and must reference every task-specific `{{variable}}` from `session.json`.
+  - `test_05_check.py` must pass `region_name=json_input['aws_region']`, read task variables from `json_input`, contain non-trivial assertions, and verify live AWS resources directly with `boto3`.
+- **AWS Academy Learner Lab Policy (`agents/academy_policy.py`)**:
+  - Restricts regions to `us-east-1` / `us-west-2`; requires passing IAM roles via `Parameter LabRoleArn`; forbids restricted CFN types (`AWS::IAM::User/Group/Role/Policy/InstanceProfile`, `AWS::Organizations::*`, `EC2Fleet`/`SpotFleet`, `Route53::HostedZone`, `KMS::Key`, `VPNConnection`); enforces EC2/RDS size caps, EBS <= 100GB (no PIOPS), ASG <= 4, lowercase RDS engines, no CloudTrail CloudWatch logs, and no S3 Glacier vault locks.
+
+## 3-Layer Memory & Deduplication (`agents/task_dedup.py`)
+
+1. **Enriched Memory Fingerprints (`task_ideas_memory.json`)**: Records canonical `aws_services`, parsed `cfn_resource_types` from CFN templates, and separates `permanent` Academy-restriction failures from transient build/lint failures.
+2. **Curriculum Coverage Balancing & Unique IDs**: Counts covered services across `task_ideas_memory.json` plus sibling task roots (`AWS_RULE_EXTRA_MEMORY_ROOTS`, e.g., `aws-game-rule-sample/tests`) to steer `AwsTaskIdeaAgent` toward underrepresented services and auto-assign non-colliding 3-digit `task_id` prefixes.
+3. **Reject-and-Retry Novelty Gate**: Checks normalized concept titles, token Jaccard overlap (`>= 0.65`), and Bedrock `amazon.titan-embed-text-v2:0` cosine similarity (`>= 0.70`, cached by SHA-256 in gitignored `task_embeddings.json`), re-prompting up to 4 times with rejection reasons on duplicates/paraphrases.
+
+## Key Environment Variables (`.env`)
+
+| Variable | Purpose |
+|---|---|
+| `STRANDS_AWS_PROFILE` / `STRANDS_AWS_REGION` | Account A Bedrock profile and region |
+| `STRANDS_IDEA_MODEL_ID` / `STRANDS_IDEA_MAX_TOKENS` | Idea agent model (`us.amazon.nova-2-lite-v1:0`, `4096`) |
+| `STRANDS_GENERATOR_MODEL_ID` / `STRANDS_GENERATOR_MAX_TOKENS` | Generator agent model (`qwen.qwen3-coder-next`, `8192`) |
+| `STRANDS_FIXER_MODEL_ID` / `STRANDS_FIXER_MAX_TOKENS` | Fixer agent model (`us.moonshotai.kimi-k3`, `12000`) |
+| `STRANDS_EMBEDDING_MODEL_ID` | Bedrock embedding model (`amazon.titan-embed-text-v2:0`) |
+| `AWS_TEST_CONFIG_PATH` | Path to Account B 4-hour session JSON (`awsTestConfig.json`) |
+| `AWS_RULE_TESTS_ROOT`, `AWS_RULE_GAME_NAME`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_UNSUCCESSFUL_ROOT` | External rule repo target directories |
+| `AWS_RULE_EXTRA_MEMORY_ROOTS` | Optional colon-separated sibling test roots scanned for curriculum coverage |
+
+## Setup & Testing
+
+```bash
+bash setup.sh
+source .venv/bin/activate
+cp .env.example .env
+cp awsTestConfig.example.json awsTestConfig.json
+
+# Offline unit tests in builder repo
+.venv/bin/pytest -v
+
+# Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)
+.venv/bin/pytest ../aws-game-rule-sample/static_tests -v
+.venv/bin/pytest ../aws-game-rule-private/static_tests -v
+```
+
+## Running the Workflow
+
+```bash
+.venv/bin/python workflow.py --iterations 20 --max-retries 3 --stop-file .workflow-stop
+```
+
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed pipeline architecture.

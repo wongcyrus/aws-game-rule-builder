@@ -1,0 +1,229 @@
+"""Pure-Python pytest runner targeting Account B (AWS Academy session)."""
+from collections.abc import Callable
+import logging
+import os
+from pathlib import Path
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import xml.etree.ElementTree as ET
+
+from agents.config import ACADEMY_CONFIG, PATHS
+from workflow.models import SessionExpiredError, TestResult, WorkflowStopRequested
+from workflow.preflight import EXPIRED_TOKEN_CODES
+
+logger = logging.getLogger(__name__)
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
+    """Terminate an entire subprocess group cleanly (SIGINT -> SIGKILL)."""
+    try:
+        os.killpg(proc.pid, signal.SIGINT)
+    except (ProcessLookupError, PermissionError):
+        proc.terminate()
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            proc.kill()
+        proc.wait()
+
+
+def _parse_skip_answer_junit(junit_path: Path) -> tuple[bool, bool]:
+    """Return (test_03_skipped, test_05_failed) from a pytest JUnit XML report."""
+    tree = ET.parse(junit_path)
+    root = tree.getroot()
+    test_03_skipped = False
+    test_05_failed = False
+
+    for testcase in root.iter("testcase"):
+        context = " ".join(
+            filter(
+                None,
+                [
+                    testcase.attrib.get("file"),
+                    testcase.attrib.get("classname"),
+                    testcase.attrib.get("name"),
+                ],
+            )
+        )
+        has_failure_or_error = (
+            testcase.find("failure") is not None or testcase.find("error") is not None
+        )
+        has_skipped = testcase.find("skipped") is not None
+        if "test_03_answer" in context and has_skipped:
+            test_03_skipped = True
+        if "test_05_check" in context and has_failure_or_error:
+            test_05_failed = True
+
+    return test_03_skipped, test_05_failed
+
+
+def _parse_skip_answer_raw_output(raw_output: str) -> tuple[bool, bool]:
+    """Fallback parser for skip-answer pytest stdout/stderr."""
+    test_03_skipped = bool(
+        re.search(r"test_03_answer\.py::[^\n]*\sSKIPPED\b", raw_output)
+        or re.search(r"SKIPPED\s*\([^)]*answer[^)]*\)", raw_output, re.IGNORECASE)
+    )
+    test_05_failed = bool(
+        re.search(r"FAILED\s+[^\n]*test_05_check\.py::", raw_output)
+        or re.search(r"test_05_check\.py::[^\n]*\sFAILED\b", raw_output)
+    )
+    return test_03_skipped, test_05_failed
+
+
+def _detect_skip_answer_outcome(junit_path: Path | None, raw_output: str) -> tuple[bool, bool]:
+    junit_03, junit_05 = False, False
+    if junit_path is not None and junit_path.exists():
+        try:
+            junit_03, junit_05 = _parse_skip_answer_junit(junit_path)
+        except Exception as exc:
+            logger.warning("Failed to parse JUnit XML %s: %s", junit_path, exc)
+
+    raw_03, raw_05 = _parse_skip_answer_raw_output(raw_output)
+    return junit_03 or raw_03, junit_05 or raw_05
+
+
+def _save_test_output(task_dir: Path, output: str, skip_answer: bool) -> Path:
+    filename = "no_answer_test_result.txt" if skip_answer else "test_result.txt"
+    out_file = task_dir / filename
+    out_file.write_text(output, encoding="utf-8")
+    return out_file
+
+
+def run_task_pytest(
+    task_id: str,
+    task_directory: str | Path,
+    *,
+    skip_answer: bool = False,
+    timeout_seconds: int = 600,
+    stop_requested_callback: Callable[[], bool] | None = None,
+) -> TestResult:
+    """Execute stateful pytest suite for a task directory using Account B credentials."""
+    task_dir = Path(task_directory)
+    if not task_dir.is_dir():
+        return TestResult(
+            is_valid=False,
+            reason=f"Task directory does not exist: {task_dir}",
+            task_id=task_id,
+            task_directory=str(task_dir),
+        )
+
+    junit_path: Path | None = None
+    if skip_answer:
+        tmp_xml = tempfile.NamedTemporaryFile(
+            prefix=f"skip_answer_{task_id}_", suffix=".xml", delete=False
+        )
+        tmp_xml.close()
+        junit_path = Path(tmp_xml.name)
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-s",
+        "--import-mode=importlib",
+        str(task_dir),
+        "--rootdir",
+        str(PATHS.pytest_rootdir),
+        "-v",
+        "--tb=short",
+    ]
+    if junit_path is not None:
+        cmd.append(f"--junitxml={junit_path}")
+
+    existing_pythonpath = os.environ.get("PYTHONPATH", "")
+    pythonpath_parts = [str(REPO_ROOT), str(PATHS.pytest_rootdir)]
+    if existing_pythonpath:
+        pythonpath_parts.append(existing_pythonpath)
+
+    env = {
+        **os.environ,
+        **ACADEMY_CONFIG.to_env_dict(),
+        "PYTHONPATH": os.pathsep.join(pythonpath_parts),
+    }
+    if skip_answer:
+        env["SKIP_ANSWER_TESTS"] = "True"
+    else:
+        env.pop("SKIP_ANSWER_TESTS", None)
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            env=env,
+            cwd=str(PATHS.pytest_rootdir),
+            start_new_session=True,
+        )
+
+        deadline = time.monotonic() + timeout_seconds
+        while proc.poll() is None:
+            if stop_requested_callback and stop_requested_callback():
+                _terminate_process_group(proc)
+                raise WorkflowStopRequested("Workflow stop requested during pytest execution")
+            if time.monotonic() > deadline:
+                _terminate_process_group(proc)
+                output, _ = proc.communicate()
+                _save_test_output(task_dir, output or "", skip_answer)
+                return TestResult(
+                    is_valid=False,
+                    reason=f"Pytest timed out after {timeout_seconds}s",
+                    task_id=task_id,
+                    task_directory=str(task_dir),
+                    raw_output=output or "",
+                )
+            time.sleep(0.25)
+
+        output, _ = proc.communicate()
+        output = output or ""
+        _save_test_output(task_dir, output, skip_answer)
+
+        if any(code in output for code in EXPIRED_TOKEN_CODES):
+            raise SessionExpiredError(
+                "AWS Academy 4-hour session token expired during pytest execution."
+            )
+
+        if skip_answer:
+            test_03_skipped, test_05_failed = _detect_skip_answer_outcome(junit_path, output)
+            passed = test_03_skipped and test_05_failed
+            if passed:
+                reason = (
+                    "Skip-answer check passed (test_03_answer.py skipped and test_05_check.py failed)"
+                )
+            else:
+                missing: list[str] = []
+                if not test_03_skipped:
+                    missing.append("test_03_answer.py was not skipped")
+                if not test_05_failed:
+                    missing.append("test_05_check.py did not fail")
+                reason = (
+                    "skip-answer validation failed: "
+                    + ", ".join(missing)
+                    + " when SKIP_ANSWER_TESTS=True"
+                )
+        else:
+            passed = proc.returncode == 0
+            reason = (
+                "All pytest checks passed"
+                if passed
+                else f"Pytest failed (exit code {proc.returncode})"
+            )
+
+        return TestResult(
+            is_valid=passed,
+            reason=reason,
+            task_id=task_id,
+            task_directory=str(task_dir),
+            raw_output=output,
+        )
+    finally:
+        if junit_path is not None and junit_path.exists():
+            junit_path.unlink(missing_ok=True)
