@@ -2,8 +2,5 @@
   "AccessKeyId": "ASIA_YOUR_4_HOUR_ACADEMY_KEY",
   "SecretAccessKey": "YOUR_4_HOUR_ACADEMY_SECRET",
   "SessionToken": "YOUR_4_HOUR_ACADEMY_SESSION_TOKEN",
-  "Region": "us-east-1",
-  "GraderParameter": "aws-game-task-stack",
-  "Trace": "",
-  "Filter": "ProjectTestsLib"
+  "Region": "us-east-1"
 }
