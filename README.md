@@ -2,13 +2,14 @@
 
 Multi-agent **pure-Python stateful AWS CloudFormation game rule builder** powered by **AWS Strands (`strands-agents`)**, **Amazon Bedrock**, and **Model Context Protocol (MCP)**, following the stateful grader phase pattern (`setup` → `ready` → `answer` → `check` → `cleanup`).
 
-## 3-Repository Split (Security Boundary)
+## 4-Repository Ecosystem (Security Boundary)
 
-Generated rules and CloudFormation solution templates (`answer.cfn.yaml`) are **never stored inside this builder repository** so students cannot read answers on GitHub:
+Generated rules and CloudFormation solution templates (`answer.cfn.yaml`) are **never stored inside this builder repository** so students cannot read assignment answers on GitHub:
 
-1. **`aws-game-rule-builder`** *(this repo)*: Strands AI agents, CFN/portability/Academy validator, Titan V2 deduplication engine, `pytest` runner, and workflow orchestrator.
-2. **`aws-game-rule-sample`** *(public)*: Self-contained `conftest.py`, `helper/aws_cfn_helper.py`, offline `static_tests/test_cfn_static.py`, and reference task `tests/sample/001_sqs_queue_basic/`.
-3. **`aws-game-rule-private`** *(private)*: Live generated assignment tasks (`tests/game01/`), `task_ideas_memory.json`, `unsuccessful/game01/`, and offline `static_tests/test_cfn_static.py`.
+1. **`aws-game-rule-builder`** *(this repo)*: Strands AI agents, CFN/portability/Academy validator, Titan V2 deduplication engine, live Bedrock cost accounting, `pytest` runner, and workflow orchestrator.
+2. **`aws-game-rule-sample`** *(public)*: Self-contained `conftest.py` (with `AWS_GAME_SESSION_JSON` runtime override), `helper/aws_cfn_helper.py`, offline `static_tests/test_cfn_static.py`, and 3 public sample tasks (`tests/sample/001_sqs_queue_basic/`, `101_cloudwatch_alarms_beginner/`, `104_secretsmanager_beginner/`). Automatically downloaded as a GitHub zip by `The-Legend-of-AWS-Warrior` CDK (`npm run build -- --stateful`).
+3. **`aws-game-rule-private`** *(private)*: Live generated private assignment tasks (`tests/game01/`), `task_ideas_memory.json`, `unsuccessful/game01/`, and offline `static_tests/test_cfn_static.py`. Uploaded separately into `GameSourceBucket` via `src/StatefulGrader/scripts/upload_game_source.py`.
+4. **`The-Legend-of-AWS-Warrior`** *(runtime & CDK)*: Runs the deployed Python 3.14 Stateful WebSocket Grader (`src/StatefulGrader`) alongside the .NET 8 stateless grader, consuming `sources/sample.zip` (CDK asset) and any private packs registered in `GraderConfigTable`.
 
 Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_GAME_NAME`, and `AWS_RULE_UNSUCCESSFUL_ROOT`.
 
@@ -28,8 +29,10 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
   - When `ENABLE_AWS_KNOWLEDGE_MCP=true` (default), Generator and Fixer load `aws___search_documentation` and `aws___read_documentation` from `https://knowledge-mcp.global.api.aws` via Streamable HTTP MCP and use Strands `ContextOffloader` (`max_result_tokens=2500`, `preview_tokens=1000`) to prevent large doc reads from bloating agent context.
 - **Isolated Fairness & Contract Reviewer (`agents/aws_task_reviewer_agent.py`)**:
   - When `ENABLE_FAIRNESS_REVIEW=true` (default), `TaskFairnessReviewerAgent` runs read-only before AWS CloudFormation deployment to verify `instruction.md`, CFN templates, and `test_05_check.py` match (`undocumented_assertions`, `untested_requirements`, `student_solvable_via_console`, no hallucinated external ARNs). Rejections short-circuit expensive AWS deploy time and route targeted feedback (`instruction`, `cfn`, `check_test`) to the Fixer.
-- **Strands OpenTelemetry & Token/Cost Trace Accounting (`workflow/telemetry.py`)**:
-  - Enables Strands OTLP/console exporters when `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `STRANDS_TRACE_CONSOLE=1` is set, and writes per-task `EventLoopMetrics` token traces to `reports/artifacts/<task_id>/usage_trace.json`.
+- **Strands OpenTelemetry & Real Bedrock Cost Accounting (`workflow/telemetry.py`, `scripts/bedrock_cost_report.py`)**:
+  - Enables Strands OTLP/console exporters when `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `STRANDS_TRACE_CONSOLE=1` is set.
+  - Fetches live on-demand Bedrock per-1M-token rates from the AWS Price List API (`pricing:GetProducts` in `us-east-1`, cached in memory with static fallback rates) to calculate per-call and per-task USD spend across `input`, `output`, `cache_read`, and `cache_write` tokens, writing `usage_trace.json` under `reports/artifacts/<task_id>/`.
+  - Run `.venv/bin/python scripts/bedrock_cost_report.py --days 7` to reconcile against actual billed Account A charges via AWS Cost Explorer (`ce:GetCostAndUsage`, excluding Credits/Refunds).
 - **Local Static CFN Validation**:
   - Multi-region `cfn-lint` (`us-east-1`, `us-west-2`), 51,200-byte inline `TemplateBody` limit, YAML/Jinja2 syntax checks, and unused CFN `Parameters` detection.
   - Both Generator and Fixer agents have the `@tool validate_cfn_local` tool to self-check `setup.cfn.yaml` / `answer.cfn.yaml` before finishing a turn.
@@ -79,10 +82,14 @@ cp awsTestConfig.example.json awsTestConfig.json
 .venv/bin/pytest ../aws-game-rule-private/static_tests -v
 ```
 
-## Running the Workflow
+## Running the Workflow & Cost Reporting
 
 ```bash
+# Generate and live-verify new tasks
 .venv/bin/python workflow.py --iterations 20 --max-retries 3 --stop-file .workflow-stop
+
+# Query Account A AWS Cost Explorer for billed Amazon Bedrock spend
+.venv/bin/python scripts/bedrock_cost_report.py --days 7
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed pipeline architecture.
