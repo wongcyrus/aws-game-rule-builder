@@ -51,9 +51,10 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 
 ## 3-Layer Memory & Deduplication (`agents/task_dedup.py`)
 
-1. **Enriched Memory Fingerprints (`task_ideas_memory.json`)**: Records canonical `aws_services`, parsed `cfn_resource_types` from CFN templates, and separates `permanent` Academy-restriction failures from transient build/lint failures.
+1. **Enriched Memory Fingerprints (`task_ideas_memory.json`)**: Records canonical `aws_services`, parsed `cfn_resource_types` from CFN templates, separates `permanent` Academy-restriction failures from transient build/lint failures, and persists atomically (`NamedTemporaryFile` + `fsync` + `os.replace`) alongside `task_embeddings.json` so crashes or mid-run stops never corrupt memory.
 2. **Curriculum Coverage Balancing & Unique IDs**: Counts covered services across `task_ideas_memory.json` plus sibling task roots (`AWS_RULE_EXTRA_MEMORY_ROOTS`, e.g., `aws-game-rule-sample/tests`) to steer `AwsTaskIdeaAgent` toward underrepresented services and auto-assign non-colliding 3-digit `task_id` prefixes.
-3. **Reject-and-Retry Novelty Gate**: Checks normalized concept titles, token Jaccard overlap (`>= 0.65`), and Bedrock `amazon.titan-embed-text-v2:0` cosine similarity (`>= 0.70`, cached by SHA-256 in gitignored `task_embeddings.json`), re-prompting up to 4 times with rejection reasons on duplicates/paraphrases.
+3. **Reject-and-Retry Novelty Gate**: Checks normalized concept titles, token Jaccard overlap (`>= 0.65`), and Bedrock `amazon.titan-embed-text-v2:0` cosine similarity (`>= 0.70`, cached atomically by SHA-256 in gitignored `task_embeddings.json`), re-prompting up to 4 times with rejection reasons on duplicates/paraphrases.
+4. **Token-Expiry & Graceful Stop Protection (`workflow/preflight.py`, `workflow/runner.py`)**: Automatically detects 4-hour AWS Academy `SessionExpiredError` before each iteration, during CFN calls, and in pytest output; stops cleanly via `touch .workflow-stop` or 1st `Ctrl+C`, deleting newly created `aws-game-*` stacks and partial local folders without recording false failures.
 
 ## Key Environment Variables (`.env`)
 
@@ -66,6 +67,7 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 | `STRANDS_REVIEWER_MODEL_ID` / `STRANDS_REVIEWER_MAX_TOKENS` | Isolated Fairness Reviewer model (`us.moonshotai.kimi-k3`, `8192`) |
 | `STRANDS_EMBEDDING_MODEL_ID` | Bedrock embedding model (`amazon.titan-embed-text-v2:0`) |
 | `ENABLE_AWS_KNOWLEDGE_MCP` / `ENABLE_FAIRNESS_REVIEW` / `ENABLE_WRONG_ANSWER_CHECK` | Feature toggles (`true`/`false`) for AWS Knowledge MCP docs, isolated fairness review, and `wrong_answer.cfn.yaml` negative testing |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` | Optional OTLP HTTP collector URL (e.g., `http://localhost:4318` for Jaeger) and service name (`aws-game-rule-builder`) for live Strands span streaming |
 | `AWS_TEST_CONFIG_PATH` | Path to Account B 4-hour session JSON (`awsTestConfig.json`) |
 | `AWS_RULE_TESTS_ROOT`, `AWS_RULE_GAME_NAME`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_UNSUCCESSFUL_ROOT` | External rule repo target directories |
 | `AWS_RULE_EXTRA_MEMORY_ROOTS` | Optional colon-separated sibling test roots scanned for curriculum coverage |
@@ -78,7 +80,7 @@ source .venv/bin/activate
 cp .env.example .env
 cp awsTestConfig.example.json awsTestConfig.json
 
-# Offline unit tests in builder repo (93 tests, 83.0% executable-line coverage)
+# Offline unit tests in builder repo (95 tests, 83.0%+ executable-line coverage)
 .venv/bin/pytest -v
 
 # Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)
