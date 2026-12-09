@@ -1,5 +1,6 @@
 """Strands hook provider for logging tool invocations and guarding against tool loops."""
 from collections import Counter
+from collections.abc import Callable
 import json
 import logging
 from typing import Any
@@ -49,12 +50,28 @@ class LoggingToolHooks(HookProvider):
         *,
         max_tool_calls: int = 25,
         max_identical_calls: int = 2,
+        event_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.logger = logger or logging.getLogger(__name__)
         self.max_tool_calls = max_tool_calls
         self.max_identical_calls = max_identical_calls
         self._call_count = 0
         self._signature_counts: Counter[tuple[str, str]] = Counter()
+        self._event_callback = event_callback
+
+    def set_event_callback(
+        self, callback: Callable[[str, dict[str, Any]], None] | None
+    ) -> None:
+        """Attach or clear a live progress callback receiving Strands tool events."""
+        self._event_callback = callback
+
+    def _emit_event(self, event_type: str, data: dict[str, Any]) -> None:
+        if self._event_callback is None:
+            return
+        try:
+            self._event_callback(event_type, data)
+        except Exception:
+            pass
 
     def reset_turn_counters(self) -> None:
         """Reset per-turn tool invocation counters before an agent run."""
@@ -98,6 +115,14 @@ class LoggingToolHooks(HookProvider):
             return
 
         self.logger.info("[TOOL START] %s input=%s", tool_name, _truncate(tool_input))
+        self._emit_event(
+            "tool_start",
+            {
+                "tool": tool_name,
+                "call_index": self._call_count,
+                "input_preview": _truncate(tool_input, 160),
+            },
+        )
 
     def on_after_tool_call(self, event: AfterToolCallEvent) -> None:
         tool_name = event.tool_use.get("name", "<unknown>")
@@ -110,10 +135,18 @@ class LoggingToolHooks(HookProvider):
                 event.exception,
                 exc_info=event.exception,
             )
+            self._emit_event(
+                "tool_error",
+                {"tool": str(tool_name), "duration_s": event.duration, "error": str(event.exception)[:200]},
+            )
             return
         if event.cancel_message is not None:
             self.logger.warning(
                 "[TOOL CANCELLED] %s reason=%s", tool_name, event.cancel_message
+            )
+            self._emit_event(
+                "tool_cancelled",
+                {"tool": str(tool_name), "reason": str(event.cancel_message)[:200]},
             )
             return
         if str(tool_name) in _MUTATING_TOOLS:
@@ -127,4 +160,8 @@ class LoggingToolHooks(HookProvider):
             tool_name,
             duration_str,
             _truncate(event.result),
+        )
+        self._emit_event(
+            "tool_end",
+            {"tool": str(tool_name), "duration_s": event.duration},
         )

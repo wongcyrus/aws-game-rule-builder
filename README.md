@@ -29,8 +29,9 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
   - When `ENABLE_AWS_KNOWLEDGE_MCP=true` (default), Generator and Fixer load `aws___search_documentation` and `aws___read_documentation` from `https://knowledge-mcp.global.api.aws` via Streamable HTTP MCP and use Strands `ContextOffloader` (`max_result_tokens=2500`, `preview_tokens=1000`) to prevent large doc reads from bloating agent context.
 - **Isolated Fairness & Contract Reviewer (`agents/aws_task_reviewer_agent.py`)**:
   - When `ENABLE_FAIRNESS_REVIEW=true` (default), `TaskFairnessReviewerAgent` runs read-only before AWS CloudFormation deployment to verify `instruction.md`, CFN templates, and `test_05_check.py` match (`undocumented_assertions`, `untested_requirements`, `student_solvable_via_console`, no hallucinated external ARNs). Rejections short-circuit expensive AWS deploy time and route targeted feedback (`instruction`, `cfn`, `check_test`) to the Fixer.
-- **Strands OpenTelemetry & Real Bedrock Cost Accounting (`workflow/telemetry.py`, `scripts/bedrock_cost_report.py`)**:
-  - Enables Strands OTLP/console exporters when `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `STRANDS_TRACE_CONSOLE=1` is set.
+- **Live Strands OpenTelemetry, Real-Time Progress Stream & Cost Accounting (`workflow/telemetry.py`, `scripts/bedrock_cost_report.py`)**:
+  - Wraps each iteration (`workflow.iteration`) and phase (`phase.preflight`, `phase.idea`, `phase.generate`, `phase.validate`, `phase.fairness_review`, `phase.pytest`, `phase.skip_answer`, `phase.wrong_answer`, `phase.fix`) in nested OpenTelemetry spans so Strands `invoke_agent`, `chat`, and `execute_tool` spans nest under one task trace, calling `force_flush()` after every phase when `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `STRANDS_TRACE_CONSOLE=1` is set.
+  - Continuously streams every Strands tool call, phase transition, token/USD update, and iteration outcome to `<reports_root>/reports/trace_events.jsonl` (append-flushed) and atomically updates `<reports_root>/reports/live_progress.json` (including active OTel `trace_id`, current task/phase/tool, completed/failed counts, and cumulative tokens/USD).
   - Fetches live on-demand Bedrock per-1M-token rates from the AWS Price List API (`pricing:GetProducts` in `us-east-1`, cached in memory with static fallback rates) to calculate per-call and per-task USD spend across `input`, `output`, `cache_read`, and `cache_write` tokens, writing `usage_trace.json` under `reports/artifacts/<task_id>/`.
   - Run `.venv/bin/python scripts/bedrock_cost_report.py --days 7` to reconcile against actual billed Account A charges via AWS Cost Explorer (`ce:GetCostAndUsage`, excluding Credits/Refunds).
 - **Negative Near-Miss Verification (`wrong_answer.cfn.yaml`, `ENABLE_WRONG_ANSWER_CHECK=true`)**:
@@ -85,11 +86,23 @@ cp awsTestConfig.example.json awsTestConfig.json
 .venv/bin/pytest ../aws-game-rule-private/static_tests -v
 ```
 
-## Running the Workflow & Cost Reporting
+## Running the Workflow with Live Strands OTLP Tracing & Cost Reporting
 
 ```bash
-# Generate and live-verify new tasks
+# Optional: start local Jaeger OTLP collector & Web UI (http://localhost:16686)
+docker run -d --rm --name strands-jaeger \
+  -e COLLECTOR_OTLP_ENABLED=true \
+  -p 16686:16686 -p 4317:4317 -p 4318:4318 \
+  jaegertracing/all-in-one:latest
+
+# Generate and live-verify new tasks with live OTLP streaming + real-time progress trace
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
+OTEL_SERVICE_NAME=aws-game-rule-builder \
 .venv/bin/python workflow.py --iterations 20 --max-retries 3 --stop-file .workflow-stop
+
+# Monitor live progress snapshot & streaming trace events
+cat ../aws-game-rule-private/reports/live_progress.json
+tail -f ../aws-game-rule-private/reports/trace_events.jsonl
 
 # Query Account A AWS Cost Explorer for billed Amazon Bedrock spend
 .venv/bin/python scripts/bedrock_cost_report.py --days 7

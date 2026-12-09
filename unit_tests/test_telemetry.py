@@ -225,3 +225,56 @@ def test_load_bedrock_price_table_filters_us_vs_global_and_ignores_batch():
     assert table["us.moonshotai.kimi-k3"].input_per_1m == 3.3
     assert table["global.moonshotai.kimi-k3"].input_per_1m == 3.0
     assert "amazon.titan-embed-text-v2:0" not in table
+
+
+def test_live_progress_tracer_streams_jsonl_atomic_progress_and_tool_hooks(tmp_path):
+    import json
+    from types import SimpleNamespace
+    from agents.logging_middleware import LoggingToolHooks
+    from workflow.telemetry import LiveProgressTracer, flush_strands_telemetry, workflow_span
+
+    tracer = LiveProgressTracer(
+        tmp_path,
+        workflow_started_at="2026-12-09T15:00:00+00:00",
+        max_iterations=10,
+        otlp_endpoint="http://localhost:4318",
+    )
+    tracer.emit("workflow_start", phase="startup")
+    with workflow_span("workflow.iteration", {"workflow.iteration": 1}, flush_on_exit=False):
+        tracer.emit("iteration_start", iteration=1, task_id="010_sqs", topic="SQS", phase="generate", role="generator")
+
+        hooks = LoggingToolHooks()
+        hooks.set_event_callback(lambda ev, data: tracer.emit(ev, role="generator", **data))
+        hooks.on_before_tool_call(SimpleNamespace(tool_use={"name": "write_file", "input": {"path": "a.py"}}, cancel_tool=None))
+        snap_during = json.loads(tracer.progress_path.read_text(encoding="utf-8"))
+        assert snap_during["current_tool"] == "write_file"
+
+        hooks.on_after_tool_call(
+            SimpleNamespace(tool_use={"name": "write_file"}, duration=0.12, exception=None, cancel_message=None, result="ok")
+        )
+        tracer.emit("agent_usage", task_id="010_sqs", role="generator", phase="generate", total_tokens=1500, estimated_usd=0.0025)
+        tracer.emit("iteration_success", iteration=1, task_id="010_sqs", topic="SQS", phase="completed")
+    tracer.emit("workflow_end", phase="done", status="session_expired", reason="4h expired")
+
+    snap = json.loads(tracer.progress_path.read_text(encoding="utf-8"))
+    assert snap["status"] == "session_expired"
+    assert snap["current_tool"] == ""
+    assert snap["completed_tasks"] == ["010_sqs"]
+    assert snap["total_agent_calls"] == 1
+    assert snap["cumulative_tokens"] == 1500
+    assert snap["cumulative_usd"] == 0.0025
+    assert list(tracer.reports_dir.glob("*.tmp")) == []
+
+    lines = [json.loads(line) for line in tracer.events_path.read_text(encoding="utf-8").splitlines()]
+    event_names = [row["event"] for row in lines]
+    assert event_names == [
+        "workflow_start",
+        "iteration_start",
+        "tool_start",
+        "tool_end",
+        "agent_usage",
+        "iteration_success",
+        "workflow_end",
+    ]
+    # flush_strands_telemetry safely returns bool even when no OTLP provider is initialized
+    assert isinstance(flush_strands_telemetry(), bool)

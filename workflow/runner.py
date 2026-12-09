@@ -48,9 +48,12 @@ from workflow.preflight import (
 )
 from workflow.reporting import append_workflow_phase_summary, archive_phase_output
 from workflow.telemetry import (
+    LiveProgressTracer,
     UsageTracker,
+    flush_strands_telemetry,
     load_bedrock_price_table,
     setup_strands_telemetry,
+    workflow_span,
 )
 
 logger = logging.getLogger(__name__)
@@ -113,6 +116,38 @@ def _reset_agent_hooks(agent: Any) -> None:
     hooks = getattr(agent, "tool_hooks", None)
     if hooks is not None and hasattr(hooks, "reset_turn_counters"):
         hooks.reset_turn_counters()
+
+
+def _attach_live_tool_hooks(
+    agent: Any, live_tracer: LiveProgressTracer | None, role: str
+) -> None:
+    if agent is None or live_tracer is None:
+        return
+    hooks = getattr(agent, "tool_hooks", None)
+    if hooks is not None and hasattr(hooks, "set_event_callback"):
+        hooks.set_event_callback(
+            lambda ev_type, data: live_tracer.emit(ev_type, role=role, **data)
+        )
+
+
+def _emit_usage_event(
+    live_tracer: LiveProgressTracer | None, rec: Any
+) -> None:
+    if live_tracer is None or rec is None:
+        return
+    live_tracer.emit(
+        "agent_usage",
+        task_id=rec.task_id,
+        role=rec.role,
+        phase=rec.phase,
+        attempt=rec.attempt,
+        model_id=rec.model_id,
+        input_tokens=rec.input_tokens,
+        output_tokens=rec.output_tokens,
+        total_tokens=rec.total_tokens,
+        cycles=rec.cycles,
+        estimated_usd=rec.estimated_usd,
+    )
 
 
 def _cleanup_new_game_stacks(pre_stacks: set[str]) -> None:
@@ -305,8 +340,9 @@ def run_single_task_workflow(
     pytest_timeout_seconds: int = 600,
     reviewer_agent: Any | None = None,
     usage_tracker: UsageTracker | None = None,
+    live_tracer: LiveProgressTracer | None = None,
 ) -> CombinedValidationResult:
-    """Execute generate -> validate -> fairness_review -> pytest -> skip_answer -> fix loop."""
+    """Execute generate -> validate -> fairness_review -> pytest -> skip_answer -> wrong_answer -> fix loop."""
     task_dir = Path(state.task_directory)
     task_dir.mkdir(parents=True, exist_ok=True)
     ensure_task_not_quarantined(task_dir)
@@ -324,10 +360,23 @@ def run_single_task_workflow(
         "regions, AZs, literal resource IDs, or IAM role ARNs), and instruction.md must be strictly student-facing "
         "(no test harness or CFN template filenames).\n"
     )
+    if live_tracer is not None:
+        live_tracer.emit(
+            "phase_start",
+            task_id=state.task_id,
+            topic=state.target_topic,
+            phase="generate",
+            role="generator",
+            attempt=1,
+        )
     _reset_agent_hooks(generator_agent)
-    gen_res = generator_agent(gen_prompt)
+    with workflow_span(
+        "phase.generate",
+        {"task.id": state.task_id, "task.topic": state.target_topic, "phase.attempt": 1},
+    ):
+        gen_res = generator_agent(gen_prompt)
     if usage_tracker is not None:
-        usage_tracker.record_agent_result(
+        rec = usage_tracker.record_agent_result(
             task_id=state.task_id,
             role="generator",
             phase="generate",
@@ -335,6 +384,9 @@ def run_single_task_workflow(
             model_id=_agent_model_id(generator_agent, "generator"),
             result=gen_res,
         )
+        _emit_usage_event(live_tracer, rec)
+    if live_tracer is not None:
+        live_tracer.emit("phase_end", task_id=state.task_id, phase="generate", attempt=1, status="completed")
 
     attempt = 0
     try:
@@ -343,7 +395,10 @@ def run_single_task_workflow(
                 raise WorkflowStopRequested("Stop requested before validation")
 
             attempt_num = attempt + 1
-            validation = validate_task_directory(state.task_id, task_dir)
+            if live_tracer is not None:
+                live_tracer.emit("phase_start", task_id=state.task_id, phase="validate", role="validator", attempt=attempt_num)
+            with workflow_span("phase.validate", {"task.id": state.task_id, "phase.attempt": attempt_num}):
+                validation = validate_task_directory(state.task_id, task_dir)
             _record_phase(
                 state,
                 phase="validate",
@@ -354,13 +409,25 @@ def run_single_task_workflow(
                 task_dir=task_dir,
                 reports_base=reports_base,
             )
+            if live_tracer is not None:
+                live_tracer.emit(
+                    "phase_end",
+                    task_id=state.task_id,
+                    phase="validate",
+                    attempt=attempt_num,
+                    status="passed" if validation.is_valid else "failed",
+                    reason=validation.reason[:200],
+                )
 
             review: TaskFairnessReview | None = None
             if validation.is_valid and reviewer_agent is not None:
+                if live_tracer is not None:
+                    live_tracer.emit("phase_start", task_id=state.task_id, phase="fairness_review", role="reviewer", attempt=attempt_num)
                 _reset_agent_hooks(reviewer_agent)
-                review, review_raw = review_task_fairness(reviewer_agent, task_dir)
+                with workflow_span("phase.fairness_review", {"task.id": state.task_id, "phase.attempt": attempt_num}):
+                    review, review_raw = review_task_fairness(reviewer_agent, task_dir)
                 if usage_tracker is not None:
-                    usage_tracker.record_agent_result(
+                    rec = usage_tracker.record_agent_result(
                         task_id=state.task_id,
                         role="reviewer",
                         phase="fairness_review",
@@ -368,6 +435,7 @@ def run_single_task_workflow(
                         model_id=_agent_model_id(reviewer_agent, "reviewer"),
                         result=review_raw,
                     )
+                    _emit_usage_event(live_tracer, rec)
                 review_reason = (
                     review.summary
                     if review.passed
@@ -384,17 +452,29 @@ def run_single_task_workflow(
                     reports_base=reports_base,
                     raw_output=review.model_dump_json(indent=2),
                 )
+                if live_tracer is not None:
+                    live_tracer.emit(
+                        "phase_end",
+                        task_id=state.task_id,
+                        phase="fairness_review",
+                        attempt=attempt_num,
+                        status="passed" if review.passed else "failed",
+                        reason=review_reason[:200],
+                    )
 
             if validation.is_valid and (review is None or review.passed):
                 pre_stacks = set(list_active_game_stacks("aws-game-"))
                 try:
-                    test_res = run_task_pytest(
-                        state.task_id,
-                        task_dir,
-                        skip_answer=False,
-                        timeout_seconds=pytest_timeout_seconds,
-                        stop_requested_callback=stop_cb,
-                    )
+                    if live_tracer is not None:
+                        live_tracer.emit("phase_start", task_id=state.task_id, phase="pytest", role="account_b", attempt=attempt_num)
+                    with workflow_span("phase.pytest", {"task.id": state.task_id, "phase.attempt": attempt_num}):
+                        test_res = run_task_pytest(
+                            state.task_id,
+                            task_dir,
+                            skip_answer=False,
+                            timeout_seconds=pytest_timeout_seconds,
+                            stop_requested_callback=stop_cb,
+                        )
                     _record_phase(
                         state,
                         phase="pytest",
@@ -406,15 +486,27 @@ def run_single_task_workflow(
                         reports_base=reports_base,
                         raw_output=test_res.raw_output,
                     )
+                    if live_tracer is not None:
+                        live_tracer.emit(
+                            "phase_end",
+                            task_id=state.task_id,
+                            phase="pytest",
+                            attempt=attempt_num,
+                            status="passed" if test_res.is_valid else "failed",
+                            reason=test_res.reason[:200],
+                        )
 
                     if test_res.is_valid:
-                        skip_res = run_task_pytest(
-                            state.task_id,
-                            task_dir,
-                            skip_answer=True,
-                            timeout_seconds=pytest_timeout_seconds,
-                            stop_requested_callback=stop_cb,
-                        )
+                        if live_tracer is not None:
+                            live_tracer.emit("phase_start", task_id=state.task_id, phase="skip_answer", role="account_b", attempt=attempt_num)
+                        with workflow_span("phase.skip_answer", {"task.id": state.task_id, "phase.attempt": attempt_num}):
+                            skip_res = run_task_pytest(
+                                state.task_id,
+                                task_dir,
+                                skip_answer=True,
+                                timeout_seconds=pytest_timeout_seconds,
+                                stop_requested_callback=stop_cb,
+                            )
                         _record_phase(
                             state,
                             phase="skip_answer",
@@ -426,6 +518,15 @@ def run_single_task_workflow(
                             reports_base=reports_base,
                             raw_output=skip_res.raw_output,
                         )
+                        if live_tracer is not None:
+                            live_tracer.emit(
+                                "phase_end",
+                                task_id=state.task_id,
+                                phase="skip_answer",
+                                attempt=attempt_num,
+                                status="passed" if skip_res.is_valid else "failed",
+                                reason=skip_res.reason[:200],
+                            )
                         test_res = skip_res
 
                     if (
@@ -433,13 +534,16 @@ def run_single_task_workflow(
                         and ENABLE_WRONG_ANSWER_CHECK
                         and (task_dir / "wrong_answer.cfn.yaml").exists()
                     ):
-                        wrong_res = run_task_pytest(
-                            state.task_id,
-                            task_dir,
-                            wrong_answer=True,
-                            timeout_seconds=pytest_timeout_seconds,
-                            stop_requested_callback=stop_cb,
-                        )
+                        if live_tracer is not None:
+                            live_tracer.emit("phase_start", task_id=state.task_id, phase="wrong_answer", role="account_b", attempt=attempt_num)
+                        with workflow_span("phase.wrong_answer", {"task.id": state.task_id, "phase.attempt": attempt_num}):
+                            wrong_res = run_task_pytest(
+                                state.task_id,
+                                task_dir,
+                                wrong_answer=True,
+                                timeout_seconds=pytest_timeout_seconds,
+                                stop_requested_callback=stop_cb,
+                            )
                         _record_phase(
                             state,
                             phase="wrong_answer",
@@ -451,6 +555,15 @@ def run_single_task_workflow(
                             reports_base=reports_base,
                             raw_output=wrong_res.raw_output,
                         )
+                        if live_tracer is not None:
+                            live_tracer.emit(
+                                "phase_end",
+                                task_id=state.task_id,
+                                phase="wrong_answer",
+                                attempt=attempt_num,
+                                status="passed" if wrong_res.is_valid else "failed",
+                                reason=wrong_res.reason[:200],
+                            )
                         test_res = wrong_res
                 finally:
                     _cleanup_new_game_stacks(pre_stacks)
@@ -497,10 +610,23 @@ def run_single_task_workflow(
                 f"Pytest/Review valid={test_res.is_valid}: {test_res.reason}\n"
                 f"Output:\n{test_res.raw_output[-2500:]}"
             )
+            if live_tracer is not None:
+                live_tracer.emit(
+                    "phase_start",
+                    task_id=state.task_id,
+                    phase="fix",
+                    role="fixer",
+                    attempt=attempt,
+                    reason=f"stage={stage}",
+                )
             _reset_agent_hooks(fixer_agent)
-            fix_res = fixer_agent(fix_prompt)
+            with workflow_span(
+                "phase.fix",
+                {"task.id": state.task_id, "phase.attempt": attempt, "failure.stage": stage},
+            ):
+                fix_res = fixer_agent(fix_prompt)
             if usage_tracker is not None:
-                usage_tracker.record_agent_result(
+                rec = usage_tracker.record_agent_result(
                     task_id=state.task_id,
                     role="fixer",
                     phase="fix",
@@ -508,9 +634,13 @@ def run_single_task_workflow(
                     model_id=_agent_model_id(fixer_agent, "fixer"),
                     result=fix_res,
                 )
+                _emit_usage_event(live_tracer, rec)
+            if live_tracer is not None:
+                live_tracer.emit("phase_end", task_id=state.task_id, phase="fix", attempt=attempt, status="completed")
     finally:
         if usage_tracker is not None:
             usage_tracker.write_task_trace(reports_base, state.task_id)
+        flush_strands_telemetry()
 
 
 async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
@@ -518,6 +648,12 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
     cfg = config or WorkflowRuntimeConfig()
     started_at = datetime.now(timezone.utc).isoformat()
     setup_strands_telemetry()
+    live_tracer = LiveProgressTracer(
+        Path(PATHS.reports_root),
+        workflow_started_at=started_at,
+        max_iterations=cfg.iterations,
+    )
+    live_tracer.emit("workflow_start", phase="startup", reason="Workflow initialized")
     price_table = load_bedrock_price_table(
         [
             STRANDS_CONFIG.idea_model_id,
@@ -538,6 +674,8 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
     embedder = BedrockEmbedder()
     embedding_store = EmbeddingStore(idea_memory.memory_file.parent / "task_embeddings.json")
 
+    end_status = "completed"
+    end_reason = "Reached max iterations"
     with GracefulStopController(cfg.stop_file) as stop_ctrl:
         mcp_client = create_filesystem_mcp_client()
         with mcp_client:
@@ -549,105 +687,178 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                 fixer_agent = create_fixer_agent(mcp_tools=builder_tools)
                 reviewer_agent = create_reviewer_agent() if ENABLE_FAIRNESS_REVIEW else None
 
+                _attach_live_tool_hooks(idea_agent, live_tracer, "idea")
+                _attach_live_tool_hooks(generator_agent, live_tracer, "generator")
+                _attach_live_tool_hooks(fixer_agent, live_tracer, "fixer")
+                _attach_live_tool_hooks(reviewer_agent, live_tracer, "reviewer")
+
                 for iteration in range(1, cfg.iterations + 1):
                     if stop_ctrl.stop_requested:
                         logger.info("Stop requested before iteration %d; exiting.", iteration)
+                        end_status = "stopped"
+                        end_reason = "Graceful stop requested"
                         break
 
                     usage_tracker = UsageTracker(price_per_million=price_table)
-                    try:
-                        preflight = run_aws_preflight_check()
-                        _reset_agent_hooks(idea_agent)
-                        used_ids = (
-                            collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
-                            | idea_memory.all_used_task_ids()
+                    with workflow_span(
+                        "workflow.iteration",
+                        {"workflow.iteration": iteration, "workflow.game": PATHS.game_name},
+                    ):
+                        live_tracer.emit(
+                            "iteration_start",
+                            iteration=iteration,
+                            task_id="",
+                            topic="",
+                            phase="preflight",
+                            role="preflight",
+                            attempt=0,
                         )
-                        concept = await generate_task_idea(
-                            idea_agent,
-                            idea_memory,
-                            embedder=embedder,
-                            used_task_ids=used_ids,
-                            extra_task_roots=PATHS.extra_memory_roots,
-                            usage_tracker=usage_tracker,
-                            model_id=_agent_model_id(idea_agent, "idea"),
-                        )
-                    except SessionExpiredError as exc:
-                        logger.error("AWS Academy 4-hour session expired: %s", exc)
-                        break
-                    except AwsConnectivityError as exc:
-                        logger.error("AWS connectivity preflight failed: %s", exc)
-                        break
+                        try:
+                            with workflow_span("phase.preflight", {"workflow.iteration": iteration}):
+                                preflight = run_aws_preflight_check()
+                            live_tracer.emit(
+                                "phase_start",
+                                iteration=iteration,
+                                phase="idea",
+                                role="idea",
+                                attempt=1,
+                            )
+                            _reset_agent_hooks(idea_agent)
+                            used_ids = (
+                                collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
+                                | idea_memory.all_used_task_ids()
+                            )
+                            with workflow_span("phase.idea", {"workflow.iteration": iteration}):
+                                concept = await generate_task_idea(
+                                    idea_agent,
+                                    idea_memory,
+                                    embedder=embedder,
+                                    used_task_ids=used_ids,
+                                    extra_task_roots=PATHS.extra_memory_roots,
+                                    usage_tracker=usage_tracker,
+                                    model_id=_agent_model_id(idea_agent, "idea"),
+                                )
+                            for rec in usage_tracker.records:
+                                if rec.role == "idea":
+                                    _emit_usage_event(live_tracer, rec)
+                        except SessionExpiredError as exc:
+                            logger.error("AWS Academy 4-hour session expired: %s", exc)
+                            end_status = "session_expired"
+                            end_reason = str(exc)
+                            break
+                        except AwsConnectivityError as exc:
+                            logger.error("AWS connectivity preflight failed: %s", exc)
+                            end_status = "connectivity_error"
+                            end_reason = str(exc)
+                            break
 
-                    variation = concept.variations[0]
-                    task_dir = PATHS.game_root / variation.task_id
-                    task_dir_preexisting = task_dir.exists()
-                    pre_stacks = set(list_active_game_stacks("aws-game-"))
-                    state = InitialWorkflowState(
-                        target_topic=concept.concept,
-                        concept_description=concept.description,
-                        difficulty=variation.difficulty,
-                        objective=variation.objective,
-                        task_id=variation.task_id,
-                        task_directory=str(task_dir),
-                        max_retries=cfg.max_retries,
-                        iteration_number=iteration,
-                        workflow_started_at=started_at,
-                    )
+                        variation = concept.variations[0]
+                        task_dir = PATHS.game_root / variation.task_id
+                        task_dir_preexisting = task_dir.exists()
+                        pre_stacks = set(list_active_game_stacks("aws-game-"))
+                        live_tracer.emit(
+                            "idea_selected",
+                            iteration=iteration,
+                            task_id=variation.task_id,
+                            topic=concept.concept,
+                            phase="generate",
+                        )
+                        state = InitialWorkflowState(
+                            target_topic=concept.concept,
+                            concept_description=concept.description,
+                            difficulty=variation.difficulty,
+                            objective=variation.objective,
+                            task_id=variation.task_id,
+                            task_directory=str(task_dir),
+                            max_retries=cfg.max_retries,
+                            iteration_number=iteration,
+                            workflow_started_at=started_at,
+                        )
 
-                    try:
-                        result = run_single_task_workflow(
-                            state,
-                            generator_agent=generator_agent,
-                            fixer_agent=fixer_agent,
-                            preflight_info=preflight,
-                            stop_controller=stop_ctrl,
-                            pytest_timeout_seconds=cfg.pytest_timeout_seconds,
-                            reviewer_agent=reviewer_agent,
-                            usage_tracker=usage_tracker,
-                        )
-                        logger.info(
-                            "Iteration %d Bedrock usage summary: %s",
-                            iteration,
-                            usage_tracker.summary(),
-                        )
-                        if result.should_keep:
-                            idea_memory.record_success(concept, task_dir=task_dir)
-                            saved_entry = idea_memory.generated_ideas.get(concept.concept)
-                            if saved_entry is not None:
-                                embedding_store.get_or_compute(
+                        try:
+                            result = run_single_task_workflow(
+                                state,
+                                generator_agent=generator_agent,
+                                fixer_agent=fixer_agent,
+                                preflight_info=preflight,
+                                stop_controller=stop_ctrl,
+                                pytest_timeout_seconds=cfg.pytest_timeout_seconds,
+                                reviewer_agent=reviewer_agent,
+                                usage_tracker=usage_tracker,
+                                live_tracer=live_tracer,
+                            )
+                            logger.info(
+                                "Iteration %d Bedrock usage summary: %s",
+                                iteration,
+                                usage_tracker.summary(),
+                            )
+                            if result.should_keep:
+                                idea_memory.record_success(concept, task_dir=task_dir)
+                                saved_entry = idea_memory.generated_ideas.get(concept.concept)
+                                if saved_entry is not None:
+                                    embedding_store.get_or_compute(
+                                        concept.concept,
+                                        format_concept_for_embedding(saved_entry),
+                                        embedder,
+                                    )
+                                live_tracer.emit(
+                                    "iteration_success",
+                                    iteration=iteration,
+                                    task_id=variation.task_id,
+                                    topic=concept.concept,
+                                    phase="completed",
+                                    status="passed",
+                                )
+                            else:
+                                reason = f"{result.validation.reason} | {result.test.reason}"
+                                is_permanent = any(
+                                    tok in reason
+                                    for tok in (
+                                        "restricted AWS Academy type",
+                                        "Unsupported AWS Academy",
+                                        "not allowed in Learner Lab",
+                                    )
+                                )
+                                idea_memory.record_failure(
                                     concept.concept,
-                                    format_concept_for_embedding(saved_entry),
-                                    embedder,
+                                    reason,
+                                    permanent=is_permanent,
+                                    concept=concept,
                                 )
-                        else:
-                            reason = f"{result.validation.reason} | {result.test.reason}"
-                            is_permanent = any(
-                                tok in reason
-                                for tok in (
-                                    "restricted AWS Academy type",
-                                    "Unsupported AWS Academy",
-                                    "not allowed in Learner Lab",
+                                live_tracer.emit(
+                                    "iteration_failed",
+                                    iteration=iteration,
+                                    task_id=variation.task_id,
+                                    topic=concept.concept,
+                                    phase="failed",
+                                    status="failed",
+                                    reason=reason[:200],
                                 )
+                        except AwsConnectivityError as exc:
+                            logger.error("Environment failure in iteration %d: %s", iteration, exc)
+                            _cleanup_new_game_stacks(pre_stacks)
+                            _quarantine_environment_failure(task_dir, str(exc))
+                            idea_memory.remove_concept(concept.concept)
+                            live_tracer.emit(
+                                "iteration_env_error",
+                                iteration=iteration,
+                                task_id=variation.task_id,
+                                phase="quarantined",
+                                reason=str(exc)[:200],
                             )
-                            idea_memory.record_failure(
-                                concept.concept,
-                                reason,
-                                permanent=is_permanent,
-                                concept=concept,
+                        except (WorkflowStopRequested, SessionExpiredError) as exc:
+                            logger.warning("Iteration %d interrupted: %s", iteration, exc)
+                            _cleanup_new_game_stacks(pre_stacks)
+                            _cleanup_interrupted_local_artifacts(
+                                task_dir, task_dir_preexisting=task_dir_preexisting
                             )
-                    except AwsConnectivityError as exc:
-                        logger.error("Environment failure in iteration %d: %s", iteration, exc)
-                        _cleanup_new_game_stacks(pre_stacks)
-                        _quarantine_environment_failure(task_dir, str(exc))
-                        idea_memory.remove_concept(concept.concept)
-                    except (WorkflowStopRequested, SessionExpiredError) as exc:
-                        logger.warning("Iteration %d interrupted: %s", iteration, exc)
-                        _cleanup_new_game_stacks(pre_stacks)
-                        _cleanup_interrupted_local_artifacts(
-                            task_dir, task_dir_preexisting=task_dir_preexisting
-                        )
-                        idea_memory.remove_concept(concept.concept)
-                        break
+                            idea_memory.remove_concept(concept.concept)
+                            end_status = "session_expired" if isinstance(exc, SessionExpiredError) else "stopped"
+                            end_reason = str(exc)
+                            break
+
+    live_tracer.emit("workflow_end", phase="done", status=end_status, reason=end_reason)
+    flush_strands_telemetry()
 
 
 def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:

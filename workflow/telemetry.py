@@ -1,21 +1,26 @@
-"""Strands OpenTelemetry setup and trace-based token/cost accounting."""
+"""Strands OpenTelemetry setup, live progress streaming, and trace-based token/cost accounting."""
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 import json
 import logging
 import os
 from pathlib import Path
+import tempfile
+import time
 from typing import Any
 
 import boto3
 
 logger = logging.getLogger(__name__)
 _TELEMETRY_INITIALIZED = False
+_TELEMETRY_INSTANCE: Any | None = None
 
 
 def setup_strands_telemetry() -> bool:
     """Enable Strands OpenTelemetry exporters when OTLP or console tracing env vars are set."""
-    global _TELEMETRY_INITIALIZED
+    global _TELEMETRY_INITIALIZED, _TELEMETRY_INSTANCE
     if _TELEMETRY_INITIALIZED:
         return True
 
@@ -35,14 +40,237 @@ def setup_strands_telemetry() -> bool:
             telemetry.setup_otlp_exporter()
         if has_console:
             telemetry.setup_console_exporter()
+        _TELEMETRY_INSTANCE = telemetry
         _TELEMETRY_INITIALIZED = True
         logger.info(
-            "Strands telemetry enabled (otlp=%s console=%s).", has_otlp, has_console
+            "Strands telemetry enabled (otlp=%s console=%s endpoint=%s).",
+            has_otlp,
+            has_console,
+            os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+            or os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            or "console",
         )
         return True
     except Exception as exc:
         logger.warning("Failed to initialize Strands telemetry (%s); continuing.", exc)
         return False
+
+
+def flush_strands_telemetry(timeout_millis: int = 5000) -> bool:
+    """Immediately flush buffered OpenTelemetry spans so collectors (e.g. Jaeger) show live progress."""
+    provider = getattr(_TELEMETRY_INSTANCE, "tracer_provider", None)
+    if provider is None:
+        try:
+            from opentelemetry import trace as otel_trace
+
+            provider = otel_trace.get_tracer_provider()
+        except Exception:
+            return False
+    force_flush = getattr(provider, "force_flush", None)
+    if not callable(force_flush):
+        return False
+    try:
+        return bool(force_flush(timeout_millis))
+    except Exception as exc:
+        logger.debug("OTel force_flush skipped: %s", exc)
+        return False
+
+
+def current_trace_id_hex() -> str:
+    """Return the active OpenTelemetry 32-char hex trace ID, or '' if no recording span is active."""
+    try:
+        from opentelemetry import trace as otel_trace
+
+        span = otel_trace.get_current_span()
+        ctx = span.get_span_context() if span is not None else None
+        if ctx is not None and ctx.trace_id:
+            return f"{ctx.trace_id:032x}"
+    except Exception:
+        pass
+    return ""
+
+
+@contextmanager
+def workflow_span(
+    name: str,
+    attributes: dict[str, Any] | None = None,
+    *,
+    flush_on_exit: bool = True,
+) -> Iterator[Any]:
+    """Open a parent OpenTelemetry span so Strands agent/tool spans nest under one task trace."""
+    try:
+        from opentelemetry import trace as otel_trace
+
+        tracer = otel_trace.get_tracer("aws-game-rule-builder")
+    except Exception:
+        yield None
+        return
+
+    clean_attrs = {
+        str(k): v
+        for k, v in (attributes or {}).items()
+        if isinstance(v, (str, bool, int, float))
+    }
+    with tracer.start_as_current_span(name, attributes=clean_attrs) as span:
+        try:
+            yield span
+        except Exception as exc:
+            try:
+                span.record_exception(exc)
+            except Exception:
+                pass
+            raise
+        finally:
+            if flush_on_exit and _TELEMETRY_INITIALIZED:
+                flush_strands_telemetry()
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    serialized = json.dumps(payload, indent=2)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(serialized)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path is not None and tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class LiveProgressTracer:
+    """Streams real-time Strands/workflow events to trace_events.jsonl and atomic live_progress.json."""
+
+    def __init__(
+        self,
+        reports_base_dir: Path,
+        *,
+        workflow_started_at: str,
+        max_iterations: int = 0,
+        otlp_endpoint: str = "",
+    ) -> None:
+        self.reports_dir = reports_base_dir / "reports"
+        self.events_path = self.reports_dir / "trace_events.jsonl"
+        self.progress_path = self.reports_dir / "live_progress.json"
+        self._start_monotonic = time.monotonic()
+        self.state: dict[str, Any] = {
+            "status": "running",
+            "workflow_started_at": workflow_started_at,
+            "updated_at": workflow_started_at,
+            "elapsed_seconds": 0.0,
+            "otlp_enabled": _TELEMETRY_INITIALIZED,
+            "otlp_endpoint": otlp_endpoint
+            or os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT")
+            or os.getenv("OTEL_EXPORTER_OTLP_TRACES_ENDPOINT")
+            or "",
+            "trace_id": "",
+            "current_iteration": 0,
+            "max_iterations": max_iterations,
+            "current_task_id": "",
+            "current_topic": "",
+            "current_phase": "starting",
+            "current_role": "",
+            "current_tool": "",
+            "current_attempt": 0,
+            "completed_tasks": [],
+            "failed_tasks": [],
+            "total_agent_calls": 0,
+            "cumulative_tokens": 0,
+            "cumulative_usd": 0.0,
+            "stop_reason": "",
+            "recent_events": [],
+        }
+
+    def emit(self, event_type: str, **fields: Any) -> dict[str, Any]:
+        """Append a live JSONL event immediately and atomically update live_progress.json."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        trace_id = current_trace_id_hex() or self.state.get("trace_id", "")
+        event: dict[str, Any] = {
+            "timestamp": now_iso,
+            "event": event_type,
+            "iteration": fields.get("iteration", self.state["current_iteration"]),
+            "task_id": fields.get("task_id", self.state["current_task_id"]),
+            "phase": fields.get("phase", self.state["current_phase"]),
+            "trace_id": trace_id,
+            **fields,
+        }
+
+        self.reports_dir.mkdir(parents=True, exist_ok=True)
+        with self.events_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(event, default=str) + "\n")
+            fh.flush()
+
+        self.state["updated_at"] = now_iso
+        self.state["elapsed_seconds"] = round(time.monotonic() - self._start_monotonic, 2)
+        self.state["otlp_enabled"] = _TELEMETRY_INITIALIZED
+        if trace_id:
+            self.state["trace_id"] = trace_id
+        if "iteration" in fields and fields["iteration"] is not None:
+            self.state["current_iteration"] = int(fields["iteration"])
+        if "task_id" in fields and fields["task_id"] is not None:
+            self.state["current_task_id"] = str(fields["task_id"])
+        if "topic" in fields and fields["topic"] is not None:
+            self.state["current_topic"] = str(fields["topic"])
+        if "phase" in fields and fields["phase"] is not None:
+            self.state["current_phase"] = str(fields["phase"])
+        if "role" in fields and fields["role"] is not None:
+            self.state["current_role"] = str(fields["role"])
+        if "attempt" in fields and fields["attempt"] is not None:
+            self.state["current_attempt"] = int(fields["attempt"])
+
+        if event_type == "tool_start":
+            self.state["current_tool"] = str(fields.get("tool", ""))
+        elif event_type in {"tool_end", "tool_error", "tool_cancelled", "agent_end", "phase_end"}:
+            self.state["current_tool"] = ""
+
+        if event_type == "agent_usage":
+            self.state["total_agent_calls"] += 1
+            self.state["cumulative_tokens"] += int(fields.get("total_tokens", 0) or 0)
+            usd = fields.get("estimated_usd")
+            if isinstance(usd, (int, float)):
+                self.state["cumulative_usd"] = round(self.state["cumulative_usd"] + float(usd), 6)
+        elif event_type == "iteration_success":
+            tid = str(fields.get("task_id", ""))
+            if tid and tid not in self.state["completed_tasks"]:
+                self.state["completed_tasks"].append(tid)
+        elif event_type == "iteration_failed":
+            tid = str(fields.get("task_id", ""))
+            if tid and tid not in self.state["failed_tasks"]:
+                self.state["failed_tasks"].append(tid)
+        elif event_type == "workflow_end":
+            self.state["status"] = str(fields.get("status", "completed"))
+            self.state["stop_reason"] = str(fields.get("reason", ""))
+
+        recent = list(self.state["recent_events"])
+        recent.append(
+            {
+                "t": now_iso,
+                "event": event_type,
+                "task_id": event.get("task_id", ""),
+                "phase": event.get("phase", ""),
+                "detail": str(
+                    fields.get("reason")
+                    or fields.get("tool")
+                    or fields.get("role")
+                    or fields.get("status")
+                    or ""
+                )[:180],
+            }
+        )
+        self.state["recent_events"] = recent[-20:]
+        _atomic_write_json(self.progress_path, self.state)
+        return event
 
 
 @dataclass(frozen=True)
