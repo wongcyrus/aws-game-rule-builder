@@ -1,7 +1,9 @@
 """AWS Task Idea Generator Agent with Memory (AWS Strands)."""
 from dataclasses import dataclass, field
 import json
+import os
 from pathlib import Path
+import tempfile
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -101,7 +103,26 @@ class TaskIdeasMemory:
             "generated_ideas": self.generated_ideas,
             "failed_ideas": self.failed_ideas,
         }
-        self.memory_file.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        serialized = json.dumps(payload, indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.memory_file.parent,
+                prefix=f".{self.memory_file.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(serialized)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self.memory_file)
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     def record_success(
         self,

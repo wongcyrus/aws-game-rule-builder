@@ -495,3 +495,41 @@ def test_aws_agent_tools_validate_and_describe(monkeypatch):
     )
     assert json.loads(aws_agent.validate_cfn_template_remote("bad"))["valid"] is False
     assert "error" in json.loads(aws_agent.describe_cfn_stack("missing"))
+
+
+def test_atomic_memory_and_embedding_saves_leave_no_tmp_files_and_preserve_on_error(tmp_path: Path, monkeypatch):
+    import json as _json
+    from agents.aws_task_idea_agent import TaskIdeasMemory
+    from agents.task_dedup import EmbeddingStore
+
+    mem_file = tmp_path / "task_ideas_memory.json"
+    mem = TaskIdeasMemory(memory_file=mem_file)
+    mem.generated_ideas["SQS"] = {"concept": "SQS"}
+    mem.save()
+    assert _json.loads(mem_file.read_text(encoding="utf-8"))["generated_ideas"]["SQS"]["concept"] == "SQS"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Simulate failure during os.replace -> original file remains intact and temp file cleaned up
+    with monkeypatch.context() as mp:
+        mp.setattr("os.replace", lambda _s, _d: (_ for _ in ()).throw(OSError("disk full")))
+        mem.generated_ideas["CORRUPT"] = {"concept": "CORRUPT"}
+        with pytest.raises(OSError, match="disk full"):
+            mem.save()
+    assert "CORRUPT" not in _json.loads(mem_file.read_text(encoding="utf-8"))["generated_ideas"]
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    emb_file = tmp_path / "task_embeddings.json"
+    store = EmbeddingStore(emb_file)
+    store._vectors["SQS"] = {"hash": "abc", "embedding": [0.5, 0.5]}
+    store.save()
+    assert _json.loads(emb_file.read_text(encoding="utf-8"))["SQS"]["hash"] == "abc"
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Interrupted cleanup removes wrong_answer_test_result.txt on pre-existing dirs
+    pre_dir = tmp_path / "pre_task"
+    pre_dir.mkdir()
+    (pre_dir / "wrong_answer_test_result.txt").write_text("out", encoding="utf-8")
+    (pre_dir / "instruction.md").write_text("keep", encoding="utf-8")
+    runner._cleanup_interrupted_local_artifacts(pre_dir, task_dir_preexisting=True)
+    assert not (pre_dir / "wrong_answer_test_result.txt").exists()
+    assert (pre_dir / "instruction.md").exists()

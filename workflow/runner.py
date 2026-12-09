@@ -59,6 +59,7 @@ INTERRUPTED_TASK_ARTIFACT_GLOBS = (
     "*.gen.yaml",
     "test_result.txt",
     "no_answer_test_result.txt",
+    "wrong_answer_test_result.txt",
     "test_*.json",
 )
 

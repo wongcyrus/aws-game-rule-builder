@@ -6,8 +6,10 @@ import hashlib
 import json
 import logging
 import math
+import os
 from pathlib import Path
 import re
+import tempfile
 from typing import TYPE_CHECKING, Any
 
 import cfnlint.decode.cfn_yaml
@@ -249,7 +251,26 @@ class EmbeddingStore:
 
     def save(self) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
-        self.store_path.write_text(json.dumps(self._vectors, indent=2), encoding="utf-8")
+        serialized = json.dumps(self._vectors, indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=self.store_path.parent,
+                prefix=f".{self.store_path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as tmp:
+                tmp_path = Path(tmp.name)
+                tmp.write(serialized)
+                tmp.flush()
+                os.fsync(tmp.fileno())
+            os.replace(tmp_path, self.store_path)
+        except Exception:
+            if tmp_path is not None and tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def _text_hash(text: str) -> str:
