@@ -37,9 +37,37 @@ def _format_avoid_summary(key: str, entry: dict[str, Any]) -> str:
     return f"- {concept}"
 
 
-def _invoke_idea_agent_once(idea_agent: Any, prompt: str) -> AwsTaskConcept | None:
+def _invoke_idea_agent_once(
+    idea_agent: Any, prompt: str
+) -> tuple[AwsTaskConcept | None, Any | None]:
+    """Invoke the idea agent and return (concept, agent_result_for_metrics)."""
     clear_last_saved_concept()
-    result = None
+    agent_resp: Any = None
+    result: Any = None
+
+    # Prefer Agent.__call__(structured_output_model=...) for real Strands Agents so
+    # both structured_output and EventLoopMetrics token counts are captured.
+    is_callable = callable(idea_agent)
+    prefers_direct_call = is_callable and (
+        idea_agent.__class__.__name__ == "Agent"
+        or not hasattr(idea_agent, "structured_output")
+    )
+
+    if prefers_direct_call:
+        try:
+            agent_resp = idea_agent(prompt, structured_output_model=AwsTaskConcept)
+        except TypeError:
+            agent_resp = idea_agent(prompt)
+        except Exception as exc:
+            logger.warning("idea_agent direct call failed (%s); falling back", exc)
+
+        structured = getattr(agent_resp, "structured_output", None)
+        if isinstance(structured, AwsTaskConcept) and structured.variations:
+            return structured, agent_resp
+        saved = get_last_saved_concept()
+        if saved is not None and saved.variations:
+            return saved, agent_resp
+
     if hasattr(idea_agent, "structured_output"):
         try:
             result = idea_agent.structured_output(AwsTaskConcept, prompt)
@@ -47,17 +75,18 @@ def _invoke_idea_agent_once(idea_agent: Any, prompt: str) -> AwsTaskConcept | No
             logger.warning("structured_output failed (%s), falling back to agent call", exc)
 
     if isinstance(result, AwsTaskConcept) and result.variations:
-        return result
+        return result, agent_resp
 
-    agent_resp = idea_agent(prompt)
-    structured = getattr(agent_resp, "structured_output", None)
-    if isinstance(structured, AwsTaskConcept) and structured.variations:
-        return structured
+    if is_callable and agent_resp is None:
+        agent_resp = idea_agent(prompt)
+        structured = getattr(agent_resp, "structured_output", None)
+        if isinstance(structured, AwsTaskConcept) and structured.variations:
+            return structured, agent_resp
 
     saved = get_last_saved_concept()
     if saved is not None and saved.variations:
-        return saved
-    return None
+        return saved, agent_resp
+    return None, agent_resp
 
 
 async def generate_task_idea(
@@ -70,6 +99,8 @@ async def generate_task_idea(
     embedder: Any | None = None,
     used_task_ids: set[str] | None = None,
     extra_task_roots: tuple[Path, ...] = (),
+    usage_tracker: Any | None = None,
+    model_id: str = "",
 ) -> AwsTaskConcept:
     """Generate a unique AWS CloudFormation task concept verified against memory, coverage, and embeddings."""
     avoid_entries: dict[str, dict[str, Any]] = dict(idea_memory.generated_ideas)
@@ -116,7 +147,16 @@ async def generate_task_idea(
     last_reason = "no valid concept produced"
     for attempt in range(1, max_attempts + 1):
         prompt = base_prompt + rejection_feedback
-        candidate = _invoke_idea_agent_once(idea_agent, prompt)
+        candidate, agent_resp = _invoke_idea_agent_once(idea_agent, prompt)
+        if usage_tracker is not None and agent_resp is not None:
+            usage_tracker.record_agent_result(
+                task_id=candidate.variations[0].task_id if candidate and candidate.variations else "idea_generation",
+                role="idea",
+                phase="idea_generation",
+                attempt=attempt,
+                model_id=model_id,
+                result=agent_resp,
+            )
         if candidate is None:
             raise ValueError("Idea agent failed to produce a valid AwsTaskConcept with variations.")
 

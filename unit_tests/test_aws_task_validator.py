@@ -445,3 +445,37 @@ def test_validate_task_directory_rejects_oversized_inline_cfn(tmp_path: Path):
     assert res.is_valid is False
     assert "51200" in res.reason
     assert "inline" in res.reason
+
+
+def test_validate_cfn_local_compact_jinja_sample_avoids_lambda_length_false_positive(tmp_path: Path):
+    task_dir = tmp_path / "020_lambda_name_sample"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / "session.json").write_text(
+        json.dumps(
+            {
+                "lambda_function_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (task_dir / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Parameters:\n"
+        "  LabRoleArn:\n"
+        "    Type: String\n"
+        "Resources:\n"
+        "  Fn:\n"
+        "    Type: AWS::Lambda::Function\n"
+        "    Properties:\n"
+        "      FunctionName: '{{lambda_function_name}}'\n"
+        "      Runtime: python3.12\n"
+        "      Handler: index.handler\n"
+        "      Role: !Ref LabRoleArn\n"
+        "      Code:\n"
+        "        ZipFile: |\n"
+        "          def handler(event, context):\n"
+        "              return {'ok': True}\n",
+        encoding="utf-8",
+    )
+    res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert res["is_valid"] is True, f"Unexpected errors: {res['errors']}"

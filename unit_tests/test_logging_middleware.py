@@ -76,3 +76,52 @@ def test_register_hooks_registers_both_events():
     hooks.register_hooks(FakeRegistry())  # type: ignore[arg-type]
     assert registered[0][0] is BeforeToolCallEvent
     assert registered[1][0] is AfterToolCallEvent
+
+
+def test_logging_tool_hooks_allows_revalidation_after_write():
+    hooks = LoggingToolHooks(max_tool_calls=20, max_identical_calls=2)
+    val_input = {"task_directory": "/tmp/task", "filename": "answer.cfn.yaml"}
+
+    # Without a mutating write in between, 3rd identical validate call is blocked.
+    for _ in range(2):
+        ev = SimpleNamespace(tool_use={"name": "validate_cfn_local", "input": val_input}, cancel_tool=False)
+        hooks.on_before_tool_call(ev)  # type: ignore[arg-type]
+        assert ev.cancel_tool is False
+    blocked = SimpleNamespace(tool_use={"name": "validate_cfn_local", "input": val_input}, cancel_tool=False)
+    hooks.on_before_tool_call(blocked)  # type: ignore[arg-type]
+    assert "Repeated identical tool call blocked" in str(blocked.cancel_tool)
+
+    # With a write_file between validations, repeat counters reset for state-sensitive tools.
+    hooks.reset_turn_counters()
+    for idx in range(4):
+        val_ev = SimpleNamespace(
+            tool_use={"name": "validate_cfn_local", "input": val_input},
+            cancel_tool=False,
+        )
+        hooks.on_before_tool_call(val_ev)  # type: ignore[arg-type]
+        assert val_ev.cancel_tool is False
+        hooks.on_after_tool_call(
+            SimpleNamespace(
+                tool_use={"name": "validate_cfn_local", "input": val_input},
+                duration=0.05,
+                exception=None,
+                cancel_message=None,
+                result={"is_valid": False},
+            )  # type: ignore[arg-type]
+        )
+
+        write_ev = SimpleNamespace(
+            tool_use={"name": "write_file", "input": {"path": "/tmp/task/answer.cfn.yaml", "content": f"v{idx}"}},
+            cancel_tool=False,
+        )
+        hooks.on_before_tool_call(write_ev)  # type: ignore[arg-type]
+        assert write_ev.cancel_tool is False
+        hooks.on_after_tool_call(
+            SimpleNamespace(
+                tool_use=write_ev.tool_use,
+                duration=0.01,
+                exception=None,
+                cancel_message=None,
+                result={"status": "success"},
+            )  # type: ignore[arg-type]
+        )

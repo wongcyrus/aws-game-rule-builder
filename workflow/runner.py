@@ -46,7 +46,11 @@ from workflow.preflight import (
     run_aws_preflight_check,
 )
 from workflow.reporting import append_workflow_phase_summary, archive_phase_output
-from workflow.telemetry import UsageTracker, setup_strands_telemetry
+from workflow.telemetry import (
+    UsageTracker,
+    load_bedrock_price_table,
+    setup_strands_telemetry,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -478,6 +482,22 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
     cfg = config or WorkflowRuntimeConfig()
     started_at = datetime.now(timezone.utc).isoformat()
     setup_strands_telemetry()
+    price_table = load_bedrock_price_table(
+        [
+            STRANDS_CONFIG.idea_model_id,
+            STRANDS_CONFIG.generator_model_id,
+            STRANDS_CONFIG.fixer_model_id,
+            STRANDS_CONFIG.reviewer_model_id,
+        ],
+        region=STRANDS_CONFIG.region_name,
+        boto_session=STRANDS_CONFIG.create_boto_session(),
+    )
+    if price_table:
+        logger.info(
+            "Loaded live AWS Pricing API Bedrock rates for %d model(s): %s",
+            len(price_table),
+            ", ".join(sorted(price_table)),
+        )
     idea_memory: TaskIdeasMemory = load_or_rebuild_memory()
     embedder = BedrockEmbedder()
     embedding_store = EmbeddingStore(idea_memory.memory_file.parent / "task_embeddings.json")
@@ -498,6 +518,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                         logger.info("Stop requested before iteration %d; exiting.", iteration)
                         break
 
+                    usage_tracker = UsageTracker(price_per_million=price_table)
                     try:
                         preflight = run_aws_preflight_check()
                         _reset_agent_hooks(idea_agent)
@@ -511,6 +532,8 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                             embedder=embedder,
                             used_task_ids=used_ids,
                             extra_task_roots=PATHS.extra_memory_roots,
+                            usage_tracker=usage_tracker,
+                            model_id=_agent_model_id(idea_agent, "idea"),
                         )
                     except SessionExpiredError as exc:
                         logger.error("AWS Academy 4-hour session expired: %s", exc)
@@ -523,7 +546,6 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                     task_dir = PATHS.game_root / variation.task_id
                     task_dir_preexisting = task_dir.exists()
                     pre_stacks = set(list_active_game_stacks("aws-game-"))
-                    usage_tracker = UsageTracker()
                     state = InitialWorkflowState(
                         target_topic=concept.concept,
                         concept_description=concept.description,
@@ -546,6 +568,11 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                             pytest_timeout_seconds=cfg.pytest_timeout_seconds,
                             reviewer_agent=reviewer_agent,
                             usage_tracker=usage_tracker,
+                        )
+                        logger.info(
+                            "Iteration %d Bedrock usage summary: %s",
+                            iteration,
+                            usage_tracker.summary(),
                         )
                         if result.should_keep:
                             idea_memory.record_success(concept, task_dir=task_dir)

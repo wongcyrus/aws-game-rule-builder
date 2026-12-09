@@ -42,6 +42,16 @@ _BUILTIN_SESSION_KEYS = frozenset(
 )
 
 
+def _sample_jinja_func(match: re.Match[str]) -> str:
+    """Return compact deterministic replacement text for Jinja helper calls in static checks."""
+    func_name = match.group(1).lower()
+    if any(tok in func_name for tok in ("number", "int", "port")):
+        return "123"
+    if any(tok in func_name for tok in ("hex", "uuid", "id")):
+        return "a1b2c3"
+    return "sample"
+
+
 def _dummy_session_context(session_data: dict[str, Any]) -> dict[str, str]:
     """Build deterministic dummy values for Jinja2 rendering during static validation."""
     ctx: dict[str, str] = {
@@ -51,8 +61,8 @@ def _dummy_session_context(session_data: dict[str, Any]) -> dict[str, str]:
     }
     for key, raw in session_data.items():
         if isinstance(raw, str):
-            rendered = _JINJA_FUNC_RE.sub(lambda m: f"sample-{key}-{m.group(1)}", raw)
-            ctx[key] = rendered.replace("{{", "").replace("}}", "") or f"sample-{key}"
+            rendered = _JINJA_FUNC_RE.sub(_sample_jinja_func, raw)
+            ctx[key] = rendered.replace("{{", "").replace("}}", "") or f"sample-{key[:20]}"
         else:
             ctx[key] = str(raw)
     return ctx
@@ -358,7 +368,7 @@ def validate_cfn_local(
     context = _dummy_session_context(session_data)
     raw_text = cfn_path.read_text(encoding="utf-8")
     for var_name in _JINJA_VAR_RE.findall(raw_text):
-        context.setdefault(var_name, f"sample-{var_name}")
+        context.setdefault(var_name, f"sample-{var_name[:20]}")
 
     errors = _validate_cfn_file(
         cfn_path,

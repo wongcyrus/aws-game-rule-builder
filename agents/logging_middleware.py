@@ -6,6 +6,18 @@ from typing import Any
 
 from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
 
+_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "create_directory", "move_file"})
+_STATE_SENSITIVE_READ_TOOLS = frozenset(
+    {
+        "validate_cfn_local",
+        "read_file",
+        "read_text_file",
+        "read_multiple_files",
+        "list_directory",
+        "search_files",
+    }
+)
+
 
 def _truncate(value: Any, limit: int = 300) -> str:
     text = repr(value)
@@ -104,6 +116,12 @@ class LoggingToolHooks(HookProvider):
                 "[TOOL CANCELLED] %s reason=%s", tool_name, event.cancel_message
             )
             return
+        if str(tool_name) in _MUTATING_TOOLS:
+            stale_keys = [
+                sig for sig in self._signature_counts if sig[0] in _STATE_SENSITIVE_READ_TOOLS
+            ]
+            for sig in stale_keys:
+                del self._signature_counts[sig]
         self.logger.info(
             "[TOOL END] %s duration=%s result=%s",
             tool_name,
