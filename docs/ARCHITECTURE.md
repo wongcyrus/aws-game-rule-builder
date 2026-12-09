@@ -29,6 +29,8 @@
 
 ## 2. Role-Based Model Configuration, Grounding & Tool Guards (`agents/`)
 
+> **Architectural Decision:** Why this repository uses `strands.Agent` + `ContextOffloader` (the Strands Harness SDK) rather than `strands-harness` (`create_harness()`) is documented in [`docs/ADR_STRANDS_HARNESS_VS_SDK.md`](ADR_STRANDS_HARNESS_VS_SDK.md).
+
 - **`agents/config.py`**:
   - `StrandsModelConfig.create_model_for_role(role)` selects per-role models and token limits:
     - `idea` → `us.amazon.nova-2-lite-v1:0` (`max_tokens=4096`)
@@ -97,4 +99,5 @@ Both `aws-game-rule-sample` and `aws-game-rule-private` carry identical self-con
 - `agents/`: `academy_policy.py`, `aws_agent.py`, `aws_task_fixer_agent.py`, `aws_task_generator_agent.py`, `aws_task_idea_agent.py`, `aws_task_reviewer_agent.py`, `aws_task_validator.py`, `config.py`, `filesystem_agent.py`, `logging_middleware.py`, `mcp_tools.py`, `pytest_runner.py`, `task_dedup.py`, `task_ideas_memory_rebuilder.py`, `task_lessons.py`
 - `workflow/`: `builder.py`, `cfn_lifecycle.py`, `idea_generator.py`, `models.py`, `preflight.py`, `reporting.py`, `runner.py`, `selectors.py`, `telemetry.py`
 - `scripts/`: `bedrock_cost_report.py` (Account A AWS Cost Explorer CLI)
-- `unit_tests/`: Offline pytest suites covering config, AWS agent, models, cost report CLI, preflight (`voc-cancel-cred`), generator/fixer, workflow runner (attempt ledger, early abort, fairness cache, reset history), live telemetry/pricing (`latest_agent_invocation`), pytest runner, validator (`validate_cfn_local`, `validate_task_local`), dedup & `task_lessons.py`, tool hooks, fairness reviewer & MCP tools, atomic saves, wrong-answer verification, CFN lifecycle, and Academy policies.
+- `docs/`: `ARCHITECTURE.md`, [`ADR_STRANDS_HARNESS_VS_SDK.md`](ADR_STRANDS_HARNESS_VS_SDK.md)
+- `unit_tests/`: Offline pytest suites covering config, AWS agent, models, cost report CLI, preflight (`voc-cancel-cred`), generator/fixer, workflow runner (attempt ledger, early abort, fairness cache, reset history, US`$50` budget cap), live telemetry/pricing (`latest_agent_invocation`), pytest runner, validator (`validate_cfn_local`, `validate_task_local`), dedup & `task_lessons.py`, tool hooks, fairness reviewer & MCP tools, atomic saves, wrong-answer verification, CFN lifecycle, and Academy policies.

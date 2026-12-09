@@ -116,4 +116,4 @@ tail -f ../aws-game-rule-private/reports/trace_events.jsonl
 .venv/bin/python scripts/bedrock_cost_report.py --days 7
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed pipeline architecture.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed pipeline architecture and [docs/ADR_STRANDS_HARNESS_VS_SDK.md](docs/ADR_STRANDS_HARNESS_VS_SDK.md) for why the Python workflow uses `strands.Agent` + `ContextOffloader` instead of `strands-harness` (`create_harness()`).
