@@ -10,14 +10,14 @@
 | - Deduplication   (titan-embed-text-v2:0)    |      | - Preflight (STS, CFN, allowed region)    |
 | - Generator Agent (qwen.qwen3-coder-next)    | ---> | - Deploy Setup & Answer CFN Stacks        |
 | - Fixer Agent     (us.moonshotai.kimi-k3)    |      | - Live Pytest (`test_01`..`test_06`)      |
-| - Fairness Review (us.moonshotai.kimi-k3)    |      | - JUnit Skip-Answer Negative Proof        |
+| - Fairness Review (us.moonshotai.kimi-k3)    |      | - JUnit Skip-Answer + Wrong-Answer Proofs |
 | - Tools: FS MCP + Knowledge MCP + validate   |      | - Auto Cleanup (`aws-game-*` stacks)      |
 | - Plugins/Guards: ContextOffloader, Hooks    |      |                                           |
 | - Pricing/Billing: Price List API + CE CLI   |      |                                           |
 +----------------------------------------------+      +-------------------------------------------+
                        |                                                   ^
                        v                                                   |
-   Writes 11-file task directories to external rule repos:                 |
+   Writes 12-file task dirs (11 core + wrong_answer.cfn.yaml) to rule repos: |
    - Public sample:  ../aws-game-rule-sample/  (tests/sample/)  -----------+
         `-- auto-downloaded as GitHub zip by The-Legend-of-AWS-Warrior CDK (`sources/sample.zip`)
    - Private assign: ../aws-game-rule-private/ (tests/game01/)  -----------+
@@ -44,18 +44,19 @@
 
 ## 3. Stateful Grader Task Contract & Cross-Account Harness
 
-Each generated task under `<rule-repo>/tests/<game>/<task_id>/` contains **11 files**:
+Each newly generated task under `<rule-repo>/tests/<game>/<task_id>/` contains **11 core files + `wrong_answer.cfn.yaml` negative proof**:
 - `__init__.py`
-- `instruction.md`: Student-facing challenge description using `{{variables}}` from `session.json` (no test harness filenames or raw account IDs).
+- `instruction.md`: Student-facing challenge description using `{{variables}}` from `session.json` (never references internal harness filenames such as `setup.cfn.yaml`, `answer.cfn.yaml`, `wrong_answer.cfn.yaml`, `test_01..06`, `session.json`, or raw account IDs).
 - `concept.md`: AWS educational guide (no `{{variable}}` leaks or account/resource IDs).
 - `session.json`: Jinja-templated task parameters (`stack_name`, `answer_stack_name`, and randomized resource names/properties).
 - `setup.cfn.yaml`: Optional prerequisite CloudFormation stack (`Resources: {}` if none).
 - `answer.cfn.yaml`: Complete CloudFormation solution template using `{{variables}}`, CFN pseudo-parameters (`AWS::Region`, `AWS::AccountId`), and `Parameter LabRoleArn` when IAM roles are attached.
+- `wrong_answer.cfn.yaml`: Deployable near-miss CloudFormation template using the same resource names/types from `session.json` as `answer.cfn.yaml`, but intentionally misconfiguring a required property (e.g., wrong `VisibilityTimeout`, alarm threshold, encryption, or tag) so `test_05_check.py` **must fail**. Statically validated (`cfn-lint`, Academy policy, portability, non-identical to `answer.cfn.yaml`) and backwards-compatible with legacy 11-file tasks.
 - `test_01_setup.py`, `test_02_ready.py`, `test_03_answer.py`, `test_05_check.py`, `test_06_cleanup.py`.
 
 Both `aws-game-rule-sample` and `aws-game-rule-private` carry identical self-contained harnesses:
 - `conftest.py`: Supports `AWS_GAME_SESSION_JSON` pre-rendered session injection (used by `The-Legend-of-AWS-Warrior`'s Python 3.14 Stateful Grader Lambda), resolves AWS region (`AWS_REGION` → `AWS_DEFAULT_REGION` → AWS session region → `us-east-1`), reads caller account via `sts:GetCallerIdentity`, and resolves `lab_role_arn` via `LAB_ROLE_ARN` / `AWS_GAME_ROLE_ARN` (defaulting to `arn:aws:iam::<account_id>:role/LabRole`).
-- `helper/aws_cfn_helper.py`: Handles CFN parameter matching (passes `LabRoleArn` only when declared), stack creation/polling/failure event extraction, `SKIP_ANSWER_TESTS=True` skipping in `deploy_answer()`, and stack deletion.
+- `helper/aws_cfn_helper.py`: Handles CFN parameter matching (passes `LabRoleArn` only when declared), stack creation/polling/failure event extraction, `SKIP_ANSWER_TESTS=True` skipping and `ANSWER_TEMPLATE_FILE` override (default `answer.cfn.yaml`, set to `wrong_answer.cfn.yaml` during negative proof) in `deploy_answer()`, and stack deletion.
 - `static_tests/test_cfn_static.py`: Offline pytest suite using compact Jinja placeholders (`123`, `a1b2c3`, `sample`) to check `session.json`, portability, unused CFN parameters, inline 51,200-byte limit, multi-region `cfn-lint`, and Python AST with zero AWS credentials.
 
 ## 4. 3-Layer Memory & Deduplication (`agents/task_dedup.py`, `workflow/idea_generator.py`)
@@ -73,15 +74,18 @@ Both `aws-game-rule-sample` and `aws-game-rule-private` carry identical self-con
 
 1. **Preflight (`workflow/preflight.py`)**: Verifies Account B region (`us-east-1` / `us-west-2`), STS identity, CloudFormation `ListStacks`, and resolves `LabRole` (raises `SessionExpiredError` if the 4-hour token expired).
 2. **Idea + Deduplication (`workflow/idea_generator.py`)**: Generates a novel `AwsTaskConcept` using `us.amazon.nova-2-lite-v1:0` and `BedrockEmbedder`.
-3. **Generate + Local Self-Check (`agents/aws_task_generator_agent.py`)**: `qwen.qwen3-coder-next` writes all 11 files via MCP tools, consults AWS Knowledge MCP docs when needed, and validates CFN templates locally with `@tool validate_cfn_local`.
-4. **Static Gate (`agents/aws_task_validator.py`, `agents/academy_policy.py`)**: Enforces file completeness, `session.json` schema/randomization, `json_input` key existence, Python AST, Jinja2 syntax, student-facing `instruction.md`, `concept.md` leak checks, zero-hardcoding portability checks, inline CFN size <= 51,200 bytes, unused `Parameters`, multi-region `cfn-lint` (`us-east-1`, `us-west-2`), and Learner Lab policies.
+3. **Generate + Local Self-Check (`agents/aws_task_generator_agent.py`)**: `qwen.qwen3-coder-next` writes all 11 core files plus `wrong_answer.cfn.yaml` via MCP tools, consults AWS Knowledge MCP docs when needed, and validates CFN templates locally with `@tool validate_cfn_local`.
+4. **Static Gate (`agents/aws_task_validator.py`, `agents/academy_policy.py`)**: Enforces file completeness, `session.json` schema/randomization, `json_input` key existence, Python AST, Jinja2 syntax, student-facing `instruction.md` (blocking leaks of `wrong_answer.cfn.yaml` too), `concept.md` leak checks, zero-hardcoding portability checks, inline CFN size <= 51,200 bytes, unused `Parameters`, multi-region `cfn-lint` (`us-east-1`, `us-west-2`), Learner Lab policies, and distinct valid `wrong_answer.cfn.yaml`.
 5. **Isolated Fairness Review (`agents/aws_task_reviewer_agent.py`)**: Read-only `TaskFairnessReviewerAgent` returns Pydantic-validated `TaskFairnessReview`; rejects undocumented assertions or uncreated external ARNs before AWS deployment (`ENABLE_FAIRNESS_REVIEW=true`).
-6. **Live Pytest + JUnit Skip-Answer (`agents/pytest_runner.py`)**: Snapshots active `aws-game-*` stacks, runs `test_01`–`test_06` against Account B, then re-runs with `SKIP_ANSWER_TESTS=True` + `--junitxml` to verify `test_03_answer.py` skipped **and** `test_05_check.py` failed.
-7. **Fault-Isolated Fix / Quarantine / Telemetry & Cost (`workflow/runner.py`, `workflow/telemetry.py`, `scripts/bedrock_cost_report.py`)**: Classifies failure stage (`instruction`, `cfn`, `check_test`, or `general`) so `us.moonshotai.kimi-k3` repairs broken artifacts cleanly up to `max_retries`; cleans up `aws-game-*` stacks in `finally:`, exports OTel spans when configured, queries live AWS Price List API rates (`pricing:GetProducts`, with cached fallback) to record USD estimates per call/task in `reports/artifacts/<task_id>/usage_trace.json`, and supports Account A billed reconciliation via `scripts/bedrock_cost_report.py`.
+6. **3-Mode Live Pytest Verification (`agents/pytest_runner.py`)**: Snapshots active `aws-game-*` stacks and runs up to three live Account B passes:
+   - **Full Pass (`test_result.txt`)**: Runs `test_01`–`test_06` with `answer.cfn.yaml` — all tests must PASS.
+   - **Skip-Answer Negative Proof (`no_answer_test_result.txt`)**: Runs with `SKIP_ANSWER_TESTS=True` + `--junitxml` — asserts `test_03_answer.py` **SKIPPED** and `test_05_check.py` **FAILED** (catches vacuous checks that pass on an empty account).
+   - **Wrong-Answer Near-Miss Proof (`wrong_answer_test_result.txt`, `ENABLE_WRONG_ANSWER_CHECK=true`)**: When `wrong_answer.cfn.yaml` exists, runs with `ANSWER_TEMPLATE_FILE=wrong_answer.cfn.yaml` + `--junitxml` — asserts `test_03_answer.py` **PASSED**, `test_05_check.py` **FAILED**, and `test_06_cleanup.py` **PASSED** (catches weak graders that only check resource existence instead of required properties).
+7. **Fault-Isolated Fix / Quarantine / Telemetry & Cost (`workflow/runner.py`, `workflow/telemetry.py`, `scripts/bedrock_cost_report.py`)**: Classifies failure stage (`instruction`, `cfn`, `check_test`, or `general` — routing weak-grader wrong-answer passes straight to `check_test`) so `us.moonshotai.kimi-k3` repairs broken artifacts cleanly up to `max_retries`; cleans up `aws-game-*` stacks in `finally:`, exports OTel spans when configured, queries live AWS Price List API rates (`pricing:GetProducts`, with cached fallback) to record USD estimates per call/task in `reports/artifacts/<task_id>/usage_trace.json`, and supports Account A billed reconciliation via `scripts/bedrock_cost_report.py`.
 
-## 6. Repository Module Layout
+## 6. Repository Module Layout & Test Coverage (83.0%)
 
 - `agents/`: `academy_policy.py`, `aws_agent.py`, `aws_task_fixer_agent.py`, `aws_task_generator_agent.py`, `aws_task_idea_agent.py`, `aws_task_reviewer_agent.py`, `aws_task_validator.py`, `config.py`, `filesystem_agent.py`, `logging_middleware.py`, `mcp_tools.py`, `pytest_runner.py`, `task_dedup.py`, `task_ideas_memory_rebuilder.py`
 - `workflow/`: `builder.py`, `cfn_lifecycle.py`, `idea_generator.py`, `models.py`, `preflight.py`, `reporting.py`, `runner.py`, `selectors.py`, `telemetry.py`
 - `scripts/`: `bedrock_cost_report.py` (Account A AWS Cost Explorer CLI)
-- `unit_tests/`: 16 pytest suites covering config, policy, validators, fairness reviewer, telemetry/pricing, CFN lifecycle, middleware, runner, memory, and deduplication
+- `unit_tests/`: **18 pytest suites (93 offline tests, 83.0% executable-line coverage)** covering config (`89.7%`), AWS agent (`98.0%`), models (`98.3%`), cost report CLI (`90.8%`), preflight (`88.6%`), generator/fixer (`86.5–86.8%`), workflow runner (`85.9%`), telemetry/pricing (`84.6%`), pytest runner (`84.0%`), validator (`83.6%`), dedup & hooks (`82.8%`), fairness reviewer & MCP tools (`82.4%`), wrong-answer verification, CFN lifecycle (`74.8%`), and Academy policies (`76.5%`)
