@@ -5,7 +5,7 @@ from strands import Agent
 from strands.vended_plugins.context_offloader import ContextOffloader, InMemoryStorage
 
 from agents.academy_policy import format_concise_policy_prompt
-from agents.aws_task_validator import validate_cfn_local
+from agents.aws_task_validator import validate_cfn_local, validate_task_local
 from agents.config import PATHS, STRANDS_CONFIG
 from agents.logging_middleware import LoggingToolHooks
 
@@ -18,7 +18,9 @@ def get_generator_instructions() -> str:
         "=== CRITICAL TOOL RULES ===\n"
         "- ALWAYS use `write_file` (NEVER `edit_file`) with ABSOLUTE paths.\n"
         "- After writing `setup.cfn.yaml`, `answer.cfn.yaml`, and `wrong_answer.cfn.yaml`, call `validate_cfn_local(task_directory, 'answer.cfn.yaml')` "
-        "(and `'wrong_answer.cfn.yaml'`, plus `'setup.cfn.yaml'` when non-empty) to catch CFN syntax, schema, Academy policy, and portability errors locally before finishing.\n"
+        "(and `'wrong_answer.cfn.yaml'`, plus `'setup.cfn.yaml'` when non-empty) to catch CFN syntax, schema, Academy policy, and portability errors locally.\n"
+        "- After writing all 12 files, ALWAYS call `validate_task_local(task_directory)` to verify every file, `instruction.md` `{{var}}` placeholder, `session.json` schema, and `test_05_check.py` AST before finishing; fix any reported issues immediately.\n"
+        "- Avoid slow >5-minute stacks (such as `AWS::RDS::DBInstance`) in `BEGINNER` tasks; prefer fast-provisioning services (SQS, SNS, Lambda, DynamoDB, S3, EventBridge, StepFunctions, CloudWatch Logs/Alarms) and use `Handler: index.lambda_handler` for inline `ZipFile` Lambdas.\n"
         "- When `aws___search_documentation` / `aws___read_documentation` tools are available, query official AWS documentation to verify exact CloudFormation resource properties, defaults, and service constraints rather than guessing.\n"
         f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
         f"- Task directory (pre-created): {PATHS.game_root}/XXX_task_name/\n\n"
@@ -127,7 +129,7 @@ def create_generator_agent(
         name="AwsTaskGeneratorAgent",
         model=resolved_model,
         system_prompt=get_generator_instructions(),
-        tools=[*mcp_tools, validate_cfn_local],
+        tools=[*mcp_tools, validate_cfn_local, validate_task_local],
         plugins=[offloader],
         hooks=[tool_hooks],
         trace_attributes={"workflow.role": "generator"},

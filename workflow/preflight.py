@@ -13,12 +13,13 @@ from workflow.models import SessionExpiredError
 
 logger = logging.getLogger(__name__)
 
-EXPIRED_TOKEN_CODES = {
+EXPIRED_TOKEN_CODES = (
     "ExpiredToken",
     "ExpiredTokenException",
     "InvalidClientTokenId",
     "RequestExpired",
-}
+    "voc-cancel-cred",
+)
 
 
 class AwsConnectivityError(Exception):
@@ -38,7 +39,7 @@ class AwsPreflightInfo:
 
 
 def is_expired_token_error(exc: Exception) -> bool:
-    """Return True if an exception indicates an expired or invalid AWS session token."""
+    """Return True if an exception indicates an expired or cancelled AWS Academy session."""
     if isinstance(exc, ClientError):
         code = exc.response.get("Error", {}).get("Code", "")
         if code in EXPIRED_TOKEN_CODES:

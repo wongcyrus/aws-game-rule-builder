@@ -340,12 +340,15 @@ def validate_cfn_local(
     """Run offline static validation (Jinja2, YAML, cfn-lint across us-east-1/us-west-2, Academy policy, portability, size) on a CloudFormation template."""
     task_dir = Path(task_directory)
     cfn_path = task_dir / filename
-    if filename not in {"setup.cfn.yaml", "answer.cfn.yaml"}:
+    if filename not in {"setup.cfn.yaml", "answer.cfn.yaml", "wrong_answer.cfn.yaml"}:
         return {
             "is_valid": False,
             "file": str(cfn_path),
             "regions_checked": list(ALLOWED_REGIONS),
-            "errors": [f"Unsupported CloudFormation filename '{filename}'; expected 'setup.cfn.yaml' or 'answer.cfn.yaml'"],
+            "errors": [
+                f"Unsupported CloudFormation filename '{filename}'; expected "
+                "'setup.cfn.yaml', 'answer.cfn.yaml', or 'wrong_answer.cfn.yaml'"
+            ],
         }
     if not cfn_path.exists():
         return {
@@ -381,6 +384,18 @@ def validate_cfn_local(
         "file": str(cfn_path),
         "regions_checked": list(ALLOWED_REGIONS),
         "errors": errors,
+    }
+
+
+@tool
+def validate_task_local(task_directory: str) -> dict[str, Any]:
+    """Run full offline validation on every file in a task directory (CFN templates, instruction.md variables, session.json, pytest syntax)."""
+    task_dir = Path(task_directory)
+    res = validate_task_directory(task_dir.name, task_dir)
+    return {
+        "is_valid": res.is_valid,
+        "task_id": res.task_id,
+        "reason": res.reason,
     }
 
 

@@ -312,7 +312,7 @@ def _safe_int(value: Any) -> int:
 
 
 def extract_detailed_usage(result: Any) -> dict[str, int]:
-    """Extract input, output, cache read/write, total tokens, and cycles from AgentResult."""
+    """Extract per-invocation input, output, cache read/write, total tokens, and cycles."""
     empty = {
         "input_tokens": 0,
         "output_tokens": 0,
@@ -327,7 +327,12 @@ def extract_detailed_usage(result: Any) -> dict[str, int]:
     if metrics is None:
         return empty
 
-    usage = getattr(metrics, "accumulated_usage", None)
+    # Strands AgentResult.metrics accumulates usage across the Agent's lifetime.
+    # Prefer latest_agent_invocation when populated so single-call costs are never double-counted.
+    latest = getattr(metrics, "latest_agent_invocation", None)
+    usage = getattr(latest, "usage", None) if latest is not None else None
+    if not isinstance(usage, dict):
+        usage = getattr(metrics, "accumulated_usage", None)
     if not isinstance(usage, dict):
         usage = {}
 
@@ -338,7 +343,10 @@ def extract_detailed_usage(result: Any) -> dict[str, int]:
     total_tokens = _safe_int(usage.get("totalTokens")) or (
         input_tokens + output_tokens + cache_read_tokens + cache_write_tokens
     )
-    cycles = _safe_int(getattr(metrics, "cycle_count", 0))
+    if latest is not None and isinstance(getattr(latest, "cycles", None), list):
+        cycles = len(latest.cycles)
+    else:
+        cycles = _safe_int(getattr(metrics, "cycle_count", 0))
     return {
         "input_tokens": input_tokens,
         "output_tokens": output_tokens,

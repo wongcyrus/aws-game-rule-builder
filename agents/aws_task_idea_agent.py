@@ -46,6 +46,7 @@ IDEA_AGENT_INSTRUCTIONS = (
     "2. Generate exactly 3 variations: BEGINNER, INTERMEDIATE, ADVANCED.\n"
     "3. Use 3-digit task IDs (001-999) in format: XXX_concept_level (e.g., 010_sqs_dlq_basic).\n"
     "4. Each variation must build progressively in complexity and be verifiable in Python via boto3.\n"
+    "5. Keep BEGINNER tasks fast-provisioning (<90s CloudFormation create/delete); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
 )
 
 

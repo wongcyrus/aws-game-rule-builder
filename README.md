@@ -37,9 +37,9 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 - **Negative Near-Miss Verification (`wrong_answer.cfn.yaml`, `ENABLE_WRONG_ANSWER_CHECK=true`)**:
   - In addition to verifying `test_05_check.py` fails when `SKIP_ANSWER_TESTS=True` (empty account), newly generated tasks include a deployable near-miss `wrong_answer.cfn.yaml` (same resource names/types, intentionally wrong property).
   - The static validator ensures `wrong_answer.cfn.yaml` passes `cfn-lint`/Academy/portability checks and differs from `answer.cfn.yaml`; the runtime runner then deploys `wrong_answer.cfn.yaml` (`ANSWER_TEMPLATE_FILE=wrong_answer.cfn.yaml`) and asserts `test_03_answer.py` **PASSES**, `test_05_check.py` **FAILS**, and `test_06_cleanup.py` **PASSES**—routing weak graders automatically to the Fixer.
-- **Local Static CFN Validation**:
-  - Multi-region `cfn-lint` (`us-east-1`, `us-west-2`), 51,200-byte inline `TemplateBody` limit, YAML/Jinja2 syntax checks, and unused CFN `Parameters` detection.
-  - Both Generator and Fixer agents have the `@tool validate_cfn_local` tool to self-check `setup.cfn.yaml` / `answer.cfn.yaml` before finishing a turn.
+- **Local Static CFN & Full-Task Validation (`@tool validate_cfn_local`, `@tool validate_task_local`)**:
+  - Multi-region `cfn-lint` (`us-east-1`, `us-west-2`), 51,200-byte inline `TemplateBody` limit, YAML/Jinja2 syntax checks, and unused CFN `Parameters` detection across `setup.cfn.yaml`, `answer.cfn.yaml`, and `wrong_answer.cfn.yaml`.
+  - Both Generator and Fixer agents have `@tool validate_cfn_local` and `@tool validate_task_local` to self-check all 12 files (`instruction.md` `{{var}}` coverage, `session.json` schema, AST, CFN portability) locally before ending a turn, eliminating preventable Fixer retries.
 - **Zero-Hardcoding & Multi-Account Portability**:
   - Account B ID, region, and `LabRole` ARN are never passed into generation prompts.
   - Static validator blocks hardcoded 12-digit account IDs, region/AZ names (`us-east-1`, `us-west-2a`), resource IDs (`ami-...`, `vpc-...`, `subnet-...`, `sg-...`), `KeyName: vockey`, literal IAM role ARNs, and non-randomized S3 `BucketName`s.
@@ -49,12 +49,17 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 - **AWS Academy Learner Lab Policy (`agents/academy_policy.py`)**:
   - Restricts regions to `us-east-1` / `us-west-2`; requires passing IAM roles via `Parameter LabRoleArn`; forbids restricted CFN types (`AWS::IAM::User/Group/Role/Policy/InstanceProfile`, `AWS::Organizations::*`, `EC2Fleet`/`SpotFleet`, `Route53::HostedZone`, `KMS::Key`, `VPNConnection`); enforces EC2/RDS size caps, EBS <= 100GB (no PIOPS), ASG <= 4, lowercase RDS engines, no CloudTrail CloudWatch logs, and no S3 Glacier vault locks.
 
-## 3-Layer Memory & Deduplication (`agents/task_dedup.py`)
+## 4-Layer Memory, Deduplication & Self-Improving Learning Loop (`agents/task_dedup.py`, `agents/task_lessons.py`)
 
-1. **Enriched Memory Fingerprints (`task_ideas_memory.json`)**: Records canonical `aws_services`, parsed `cfn_resource_types` from CFN templates, separates `permanent` Academy-restriction failures from transient build/lint failures, and persists atomically (`NamedTemporaryFile` + `fsync` + `os.replace`) alongside `task_embeddings.json` so crashes or mid-run stops never corrupt memory.
-2. **Curriculum Coverage Balancing & Unique IDs**: Counts covered services across `task_ideas_memory.json` plus sibling task roots (`AWS_RULE_EXTRA_MEMORY_ROOTS`, e.g., `aws-game-rule-sample/tests`) to steer `AwsTaskIdeaAgent` toward underrepresented services and auto-assign non-colliding 3-digit `task_id` prefixes.
+1. **Enriched Memory Fingerprints (`task_ideas_memory.json`)**: Records canonical `aws_services`, parsed `cfn_resource_types` from CFN templates, separates `permanent` AWS Academy restrictions from transient build/lint failures, and persists atomically (`NamedTemporaryFile` + `fsync` + `os.replace`) alongside `task_embeddings.json` so crashes or mid-run stops never corrupt memory.
+2. **Curriculum Coverage Balancing & Unique IDs**: Counts covered services across `task_ideas_memory.json` plus sibling task roots (`AWS_RULE_EXTRA_MEMORY_ROOTS`, e.g., `aws-game-rule-sample/tests`) to steer `AwsTaskIdeaAgent` toward underrepresented services (without redundant filesystem tool calls) and auto-assign non-colliding 3-digit `task_id` prefixes.
 3. **Reject-and-Retry Novelty Gate**: Checks normalized concept titles, token Jaccard overlap (`>= 0.65`), and Bedrock `amazon.titan-embed-text-v2:0` cosine similarity (`>= 0.70`, cached atomically by SHA-256 in gitignored `task_embeddings.json`), re-prompting up to 4 times with rejection reasons on duplicates/paraphrases.
-4. **Token-Expiry & Graceful Stop Protection (`workflow/preflight.py`, `workflow/runner.py`)**: Automatically detects 4-hour AWS Academy `SessionExpiredError` before each iteration, during CFN calls, and in pytest output; stops cleanly via `touch .workflow-stop` or 1st `Ctrl+C`, deleting newly created `aws-game-*` stacks and partial local folders without recording false failures.
+4. **Cross-Run Pitfall Memory (`task_lessons.json`), Attempt Ledger, Early Abort & Reset State (`workflow/runner.py`, `workflow/telemetry.py`)**:
+   - **Per-Call State & Telemetry Isolation**: Clears `agent.messages` and resets `EventLoopMetrics` before every task/phase invocation on reused Strands `Agent` instances, and prefers `metrics.latest_agent_invocation` in `extract_detailed_usage()` to prevent quadratic context growth and cumulative token double-counting.
+   - **Cross-Run Pitfall Distillation**: Atomically persists concise generalized rules (`task_lessons.json`) extracted deterministically (`$0`) from validation/CFN/pytest failures and injects them into Generator and Fixer prompts.
+   - **Attempt Ledger & Early Abort**: Passes prior failed `(attempt, stage, summary)` ledger entries to the Fixer and aborts retries early (`phase="early_abort"`) when consecutive Fixer attempts produce the exact same normalized failure signature.
+   - **Fairness Review Content-Hash Cache**: Caches passing `TaskFairnessReview` results by SHA-256 of `(session.json, instruction.md, setup.cfn.yaml, answer.cfn.yaml, test_05_check.py)` across retries when untouched.
+5. **Token-Expiry & Graceful Stop Protection (`workflow/preflight.py`, `workflow/runner.py`)**: Automatically detects 4-hour AWS Academy `SessionExpiredError` (including explicit deny `policy/voc-cancel-cred`, `ExpiredToken`, `InvalidClientTokenId`) before each iteration, during CFN calls, and in pytest output; stops cleanly via `touch .workflow-stop` or 1st `Ctrl+C`, deleting newly created `aws-game-*` stacks and partial local folders without recording false failures.
 
 ## Key Environment Variables (`.env`)
 

@@ -2,13 +2,17 @@
 import argparse
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 from pathlib import Path
+import re
 import shutil
 import signal
 from threading import current_thread, main_thread
 from typing import Any
+
+from strands.telemetry.metrics import EventLoopMetrics
 
 from agents.aws_task_fixer_agent import create_fixer_agent
 from agents.aws_task_generator_agent import create_generator_agent
@@ -30,6 +34,7 @@ from agents.mcp_tools import create_filesystem_mcp_client, optional_aws_knowledg
 from agents.pytest_runner import run_task_pytest
 from agents.task_dedup import BedrockEmbedder, EmbeddingStore, format_concept_for_embedding
 from agents.task_ideas_memory_rebuilder import collect_task_ids, load_or_rebuild_memory
+from agents.task_lessons import TaskLessonsMemory
 from workflow.cfn_lifecycle import delete_cfn_stack, list_active_game_stacks
 from workflow.idea_generator import generate_task_idea
 from workflow.models import (
@@ -112,10 +117,71 @@ class GracefulStopController:
             raise KeyboardInterrupt("Forced abort on second Ctrl+C")
 
 
-def _reset_agent_hooks(agent: Any) -> None:
+def _reset_agent_hooks(agent: Any, *, clear_history: bool = False) -> None:
+    """Reset turn counters and optionally clear Strands messages + accumulated metrics."""
     hooks = getattr(agent, "tool_hooks", None)
     if hooks is not None and hasattr(hooks, "reset_turn_counters"):
         hooks.reset_turn_counters()
+    if clear_history:
+        messages = getattr(agent, "messages", None)
+        if isinstance(messages, list):
+            messages.clear()
+        if isinstance(getattr(agent, "event_loop_metrics", None), EventLoopMetrics):
+            agent.event_loop_metrics = EventLoopMetrics()
+
+
+_FAIRNESS_WATCHED_FILES = (
+    "session.json",
+    "instruction.md",
+    "setup.cfn.yaml",
+    "answer.cfn.yaml",
+    "test_05_check.py",
+)
+_EPHEMERAL_SIG_RE = re.compile(r"(?:aws-game-[a-z0-9-]+|-\d{3,6}|arn:aws:[a-z0-9-]+:[^:\s]+:\d{12}:[^\s]+)")
+
+
+def _fairness_review_fingerprint(task_dir: Path) -> str:
+    """Compute content SHA-256 of the task files inspected during fairness review."""
+    hasher = hashlib.sha256()
+    for rel in _FAIRNESS_WATCHED_FILES:
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\x00")
+        fpath = task_dir / rel
+        if fpath.exists():
+            hasher.update(fpath.read_bytes())
+        else:
+            hasher.update(b"<missing>")
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
+def _failure_signature(
+    stage: str, validation: ValidationResult, test_res: TestResult
+) -> tuple[str, str]:
+    """Build normalized signature to detect repeated zero-progress fix retries."""
+    if not validation.is_valid:
+        raw = validation.reason
+    else:
+        err_line = ""
+        for line in test_res.raw_output.splitlines():
+            stripped = line.strip()
+            if stripped.startswith(("E ", "FAILED ", "botocore.exceptions.")):
+                err_line = stripped
+                break
+        raw = f"{test_res.reason} | {err_line}" if err_line else test_res.reason
+    normalized = re.sub(r"\s+", " ", _EPHEMERAL_SIG_RE.sub("<RAND>", raw)).strip()
+    return stage, normalized[:200]
+
+
+def _format_attempt_ledger(ledger: list[dict[str, Any]]) -> str:
+    if not ledger:
+        return ""
+    lines = ["=== PRIOR ATTEMPT LEDGER (DO NOT REPEAT THESE FAILURES) ==="]
+    for entry in ledger:
+        lines.append(
+            f"- Attempt {entry['attempt']} [{entry['stage']}]: {entry['summary']}"
+        )
+    return "\n".join(lines)
 
 
 def _attach_live_tool_hooks(
@@ -341,6 +407,7 @@ def run_single_task_workflow(
     reviewer_agent: Any | None = None,
     usage_tracker: UsageTracker | None = None,
     live_tracer: LiveProgressTracer | None = None,
+    lessons_memory: TaskLessonsMemory | None = None,
 ) -> CombinedValidationResult:
     """Execute generate -> validate -> fairness_review -> pytest -> skip_answer -> wrong_answer -> fix loop."""
     task_dir = Path(state.task_directory)
@@ -349,6 +416,7 @@ def run_single_task_workflow(
 
     stop_cb = (lambda: stop_controller.stop_requested) if stop_controller else None
     reports_base = Path(PATHS.reports_root)
+    lessons_section = lessons_memory.format_for_prompt() if lessons_memory is not None else ""
 
     gen_prompt = (
         f"Create AWS CloudFormation stateful Python task '{state.task_id}' in directory '{task_dir}'.\n"
@@ -360,6 +428,8 @@ def run_single_task_workflow(
         "regions, AZs, literal resource IDs, or IAM role ARNs), and instruction.md must be strictly student-facing "
         "(no test harness or CFN template filenames).\n"
     )
+    if lessons_section:
+        gen_prompt += f"\n{lessons_section}\n"
     if live_tracer is not None:
         live_tracer.emit(
             "phase_start",
@@ -369,7 +439,7 @@ def run_single_task_workflow(
             role="generator",
             attempt=1,
         )
-    _reset_agent_hooks(generator_agent)
+    _reset_agent_hooks(generator_agent, clear_history=True)
     with workflow_span(
         "phase.generate",
         {"task.id": state.task_id, "task.topic": state.target_topic, "phase.attempt": 1},
@@ -389,6 +459,9 @@ def run_single_task_workflow(
         live_tracer.emit("phase_end", task_id=state.task_id, phase="generate", attempt=1, status="completed")
 
     attempt = 0
+    attempt_ledger: list[dict[str, Any]] = []
+    failure_signatures: list[tuple[str, str]] = []
+    last_passed_review: tuple[str, TaskFairnessReview] | None = None
     try:
         while True:
             if stop_cb and stop_cb():
@@ -421,26 +494,33 @@ def run_single_task_workflow(
 
             review: TaskFairnessReview | None = None
             if validation.is_valid and reviewer_agent is not None:
+                review_fp = _fairness_review_fingerprint(task_dir)
                 if live_tracer is not None:
                     live_tracer.emit("phase_start", task_id=state.task_id, phase="fairness_review", role="reviewer", attempt=attempt_num)
-                _reset_agent_hooks(reviewer_agent)
-                with workflow_span("phase.fairness_review", {"task.id": state.task_id, "phase.attempt": attempt_num}):
-                    review, review_raw = review_task_fairness(reviewer_agent, task_dir)
-                if usage_tracker is not None:
-                    rec = usage_tracker.record_agent_result(
-                        task_id=state.task_id,
-                        role="reviewer",
-                        phase="fairness_review",
-                        attempt=attempt_num,
-                        model_id=_agent_model_id(reviewer_agent, "reviewer"),
-                        result=review_raw,
+                if last_passed_review is not None and last_passed_review[0] == review_fp:
+                    review = last_passed_review[1]
+                    review_reason = f"Cached fairness review pass: {review.summary}"
+                else:
+                    _reset_agent_hooks(reviewer_agent, clear_history=True)
+                    with workflow_span("phase.fairness_review", {"task.id": state.task_id, "phase.attempt": attempt_num}):
+                        review, review_raw = review_task_fairness(reviewer_agent, task_dir)
+                    if usage_tracker is not None:
+                        rec = usage_tracker.record_agent_result(
+                            task_id=state.task_id,
+                            role="reviewer",
+                            phase="fairness_review",
+                            attempt=attempt_num,
+                            model_id=_agent_model_id(reviewer_agent, "reviewer"),
+                            result=review_raw,
+                        )
+                        _emit_usage_event(live_tracer, rec)
+                    if review.passed:
+                        last_passed_review = (review_fp, review)
+                    review_reason = (
+                        review.summary
+                        if review.passed
+                        else f"{review.failure_stage}: {'; '.join(review.issues)}"
                     )
-                    _emit_usage_event(live_tracer, rec)
-                review_reason = (
-                    review.summary
-                    if review.passed
-                    else f"{review.failure_stage}: {'; '.join(review.issues)}"
-                )
                 _record_phase(
                     state,
                     phase="fairness_review",
@@ -596,12 +676,51 @@ def run_single_task_workflow(
 
             if combined.should_keep or not combined.should_retry:
                 if not combined.should_keep and task_dir.exists():
+                    if lessons_memory is not None:
+                        fail_stage = classify_failure_stage(validation, test_res, review=review)
+                        fail_reason = validation.reason if not validation.is_valid else test_res.reason
+                        lessons_memory.record_from_failure(fail_stage, fail_reason, test_res.raw_output)
+                    _move_to_unsuccessful(task_dir)
+                return combined
+
+            stage = classify_failure_stage(validation, test_res, review=review)
+            primary_reason = validation.reason if not validation.is_valid else test_res.reason
+            sig = _failure_signature(stage, validation, test_res)
+            failure_signatures.append(sig)
+            attempt_ledger.append(
+                {
+                    "attempt": attempt_num,
+                    "stage": stage,
+                    "summary": re.sub(r"\s+", " ", primary_reason).strip()[:220],
+                }
+            )
+            if lessons_memory is not None:
+                lessons_memory.record_from_failure(stage, primary_reason, test_res.raw_output)
+
+            if attempt >= 1 and len(failure_signatures) >= 2 and failure_signatures[-1] == failure_signatures[-2]:
+                logger.warning(
+                    "Task '%s' repeated identical failure signature on stage='%s'; aborting retries early.",
+                    state.task_id,
+                    stage,
+                )
+                _record_phase(
+                    state,
+                    phase="early_abort",
+                    attempt=attempt_num,
+                    status="failed",
+                    is_valid=False,
+                    reason=f"Repeated identical failure signature after fix: [{sig[0]}] {sig[1]}",
+                    task_dir=task_dir,
+                    reports_base=reports_base,
+                )
+                if task_dir.exists():
                     _move_to_unsuccessful(task_dir)
                 return combined
 
             attempt += 1
-            stage = classify_failure_stage(validation, test_res, review=review)
             guidance = _STAGE_GUIDANCE.get(stage, _STAGE_GUIDANCE["general"])
+            ledger_block = _format_attempt_ledger(attempt_ledger)
+            updated_lessons = lessons_memory.format_for_prompt() if lessons_memory is not None else lessons_section
             fix_prompt = (
                 f"Fix AWS CloudFormation stateful Python task '{state.task_id}' in '{task_dir}'.\n"
                 f"Failure stage: {stage}\n"
@@ -610,6 +729,10 @@ def run_single_task_workflow(
                 f"Pytest/Review valid={test_res.is_valid}: {test_res.reason}\n"
                 f"Output:\n{test_res.raw_output[-2500:]}"
             )
+            if ledger_block:
+                fix_prompt += f"\n\n{ledger_block}"
+            if updated_lessons:
+                fix_prompt += f"\n\n{updated_lessons}"
             if live_tracer is not None:
                 live_tracer.emit(
                     "phase_start",
@@ -619,7 +742,7 @@ def run_single_task_workflow(
                     attempt=attempt,
                     reason=f"stage={stage}",
                 )
-            _reset_agent_hooks(fixer_agent)
+            _reset_agent_hooks(fixer_agent, clear_history=True)
             with workflow_span(
                 "phase.fix",
                 {"task.id": state.task_id, "phase.attempt": attempt, "failure.stage": stage},
@@ -671,6 +794,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
             ", ".join(sorted(price_table)),
         )
     idea_memory: TaskIdeasMemory = load_or_rebuild_memory()
+    lessons_memory = TaskLessonsMemory(idea_memory.memory_file.parent / "task_lessons.json")
     embedder = BedrockEmbedder()
     embedding_store = EmbeddingStore(idea_memory.memory_file.parent / "task_embeddings.json")
 
@@ -682,7 +806,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
             with optional_aws_knowledge_tools(enabled=ENABLE_AWS_KNOWLEDGE_MCP) as aws_docs_tools:
                 fs_tools = mcp_client.list_tools_sync()
                 builder_tools = [*fs_tools, *aws_docs_tools]
-                idea_agent = create_idea_agent(tools=fs_tools)
+                idea_agent = create_idea_agent()
                 generator_agent = create_generator_agent(mcp_tools=builder_tools)
                 fixer_agent = create_fixer_agent(mcp_tools=builder_tools)
                 reviewer_agent = create_reviewer_agent() if ENABLE_FAIRNESS_REVIEW else None
@@ -723,7 +847,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 role="idea",
                                 attempt=1,
                             )
-                            _reset_agent_hooks(idea_agent)
+                            _reset_agent_hooks(idea_agent, clear_history=True)
                             used_ids = (
                                 collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
                                 | idea_memory.all_used_task_ids()
@@ -786,6 +910,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 reviewer_agent=reviewer_agent,
                                 usage_tracker=usage_tracker,
                                 live_tracer=live_tracer,
+                                lessons_memory=lessons_memory,
                             )
                             logger.info(
                                 "Iteration %d Bedrock usage summary: %s",
