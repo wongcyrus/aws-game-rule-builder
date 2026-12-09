@@ -13,9 +13,19 @@ from typing import Any
 from agents.aws_task_fixer_agent import create_fixer_agent
 from agents.aws_task_generator_agent import create_generator_agent
 from agents.aws_task_idea_agent import TaskIdeasMemory, create_idea_agent
+from agents.aws_task_reviewer_agent import (
+    TaskFairnessReview,
+    create_reviewer_agent,
+    review_task_fairness,
+)
 from agents.aws_task_validator import validate_task_directory
-from agents.config import PATHS
-from agents.mcp_tools import create_filesystem_mcp_client
+from agents.config import (
+    ENABLE_AWS_KNOWLEDGE_MCP,
+    ENABLE_FAIRNESS_REVIEW,
+    PATHS,
+    STRANDS_CONFIG,
+)
+from agents.mcp_tools import create_filesystem_mcp_client, optional_aws_knowledge_tools
 from agents.pytest_runner import run_task_pytest
 from agents.task_dedup import BedrockEmbedder, EmbeddingStore, format_concept_for_embedding
 from agents.task_ideas_memory_rebuilder import collect_task_ids, load_or_rebuild_memory
@@ -26,6 +36,7 @@ from workflow.models import (
     InitialWorkflowState,
     SessionExpiredError,
     TestResult,
+    ValidationResult,
     WorkflowStopRequested,
 )
 from workflow.preflight import (
@@ -35,6 +46,7 @@ from workflow.preflight import (
     run_aws_preflight_check,
 )
 from workflow.reporting import append_workflow_phase_summary, archive_phase_output
+from workflow.telemetry import UsageTracker, setup_strands_telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +210,76 @@ def _record_phase(
     )
 
 
+def _agent_model_id(agent: Any, role: str) -> str:
+    model = getattr(agent, "model", None)
+    if model is not None and hasattr(model, "get_config"):
+        try:
+            cfg = model.get_config()
+            if isinstance(cfg, dict) and cfg.get("model_id"):
+                return str(cfg["model_id"])
+        except Exception:
+            pass
+    return str(getattr(STRANDS_CONFIG, f"{role}_model_id", None) or STRANDS_CONFIG.model_id)
+
+
+def classify_failure_stage(
+    validation: ValidationResult,
+    test_res: TestResult,
+    review: TaskFairnessReview | None = None,
+) -> str:
+    """Classify the responsible failure stage ('instruction', 'cfn', 'check_test', or 'general')."""
+    if review is not None and not review.passed:
+        return review.failure_stage
+
+    if not validation.is_valid:
+        reason = validation.reason
+        if "instruction.md" in reason:
+            return "instruction"
+        if any(
+            tok in reason
+            for tok in (
+                ".cfn.yaml",
+                "cfn-lint",
+                "CloudFormation parameter",
+                "restricted AWS Academy type",
+                "placeholder AMI ID",
+                "YAML/CFN",
+            )
+        ):
+            return "cfn"
+        if "test_05_check.py" in reason:
+            return "check_test"
+        return "general"
+
+    runtime_text = f"{test_res.reason}\n{test_res.raw_output}"
+    if any(
+        tok in runtime_text
+        for tok in ("CreateStack", "CREATE_FAILED", "ROLLBACK", "setup.cfn.yaml", "answer.cfn.yaml")
+    ):
+        return "cfn"
+    if any(tok in runtime_text for tok in ("test_05_check.py", "skip-answer", "AssertionError")):
+        return "check_test"
+    return "general"
+
+
+_STAGE_GUIDANCE = {
+    "instruction": (
+        "Focus on `instruction.md`: make it strictly student-facing, include all task "
+        "`session.json` `{{variables}}`, and explicitly specify every property tested in `test_05_check.py`."
+    ),
+    "cfn": (
+        "Focus on `setup.cfn.yaml` / `answer.cfn.yaml`: fix CloudFormation syntax, Academy guardrails, "
+        "unused parameters, portability, or uncreated external ARNs, and run `validate_cfn_local`."
+    ),
+    "check_test": (
+        "Focus on `test_05_check.py` (and its alignment with `instruction.md` and `answer.cfn.yaml`): "
+        "pass `region_name=json_input['aws_region']`, match `session.json` variables, verify live AWS properties via `boto3`, "
+        "and ensure it fails when `test_03_answer.py` is skipped."
+    ),
+    "general": "Inspect the failing file(s) and apply minimal targeted fixes via `write_file`.",
+}
+
+
 def run_single_task_workflow(
     state: InitialWorkflowState,
     *,
@@ -206,8 +288,10 @@ def run_single_task_workflow(
     preflight_info: AwsPreflightInfo,
     stop_controller: GracefulStopController | None = None,
     pytest_timeout_seconds: int = 600,
+    reviewer_agent: Any | None = None,
+    usage_tracker: UsageTracker | None = None,
 ) -> CombinedValidationResult:
-    """Execute generate -> validate -> pytest -> skip_answer -> fix loop for one task."""
+    """Execute generate -> validate -> fairness_review -> pytest -> skip_answer -> fix loop."""
     task_dir = Path(state.task_directory)
     task_dir.mkdir(parents=True, exist_ok=True)
     ensure_task_not_quarantined(task_dir)
@@ -226,109 +310,174 @@ def run_single_task_workflow(
         "(no test harness or CFN template filenames).\n"
     )
     _reset_agent_hooks(generator_agent)
-    generator_agent(gen_prompt)
-
-    attempt = 0
-    while True:
-        if stop_cb and stop_cb():
-            raise WorkflowStopRequested("Stop requested before validation")
-
-        attempt_num = attempt + 1
-        validation = validate_task_directory(state.task_id, task_dir)
-        _record_phase(
-            state,
-            phase="validate",
-            attempt=attempt_num,
-            status="passed" if validation.is_valid else "failed",
-            is_valid=validation.is_valid,
-            reason=validation.reason,
-            task_dir=task_dir,
-            reports_base=reports_base,
+    gen_res = generator_agent(gen_prompt)
+    if usage_tracker is not None:
+        usage_tracker.record_agent_result(
+            task_id=state.task_id,
+            role="generator",
+            phase="generate",
+            attempt=1,
+            model_id=_agent_model_id(generator_agent, "generator"),
+            result=gen_res,
         )
 
-        if validation.is_valid:
-            pre_stacks = set(list_active_game_stacks("aws-game-"))
-            try:
-                test_res = run_task_pytest(
-                    state.task_id,
-                    task_dir,
-                    skip_answer=False,
-                    timeout_seconds=pytest_timeout_seconds,
-                    stop_requested_callback=stop_cb,
+    attempt = 0
+    try:
+        while True:
+            if stop_cb and stop_cb():
+                raise WorkflowStopRequested("Stop requested before validation")
+
+            attempt_num = attempt + 1
+            validation = validate_task_directory(state.task_id, task_dir)
+            _record_phase(
+                state,
+                phase="validate",
+                attempt=attempt_num,
+                status="passed" if validation.is_valid else "failed",
+                is_valid=validation.is_valid,
+                reason=validation.reason,
+                task_dir=task_dir,
+                reports_base=reports_base,
+            )
+
+            review: TaskFairnessReview | None = None
+            if validation.is_valid and reviewer_agent is not None:
+                _reset_agent_hooks(reviewer_agent)
+                review, review_raw = review_task_fairness(reviewer_agent, task_dir)
+                if usage_tracker is not None:
+                    usage_tracker.record_agent_result(
+                        task_id=state.task_id,
+                        role="reviewer",
+                        phase="fairness_review",
+                        attempt=attempt_num,
+                        model_id=_agent_model_id(reviewer_agent, "reviewer"),
+                        result=review_raw,
+                    )
+                review_reason = (
+                    review.summary
+                    if review.passed
+                    else f"{review.failure_stage}: {'; '.join(review.issues)}"
                 )
                 _record_phase(
                     state,
-                    phase="pytest",
+                    phase="fairness_review",
                     attempt=attempt_num,
-                    status="passed" if test_res.is_valid else "failed",
-                    is_valid=test_res.is_valid,
-                    reason=test_res.reason,
+                    status="passed" if review.passed else "failed",
+                    is_valid=review.passed,
+                    reason=review_reason,
                     task_dir=task_dir,
                     reports_base=reports_base,
-                    raw_output=test_res.raw_output,
+                    raw_output=review.model_dump_json(indent=2),
                 )
 
-                if test_res.is_valid:
-                    skip_res = run_task_pytest(
+            if validation.is_valid and (review is None or review.passed):
+                pre_stacks = set(list_active_game_stacks("aws-game-"))
+                try:
+                    test_res = run_task_pytest(
                         state.task_id,
                         task_dir,
-                        skip_answer=True,
+                        skip_answer=False,
                         timeout_seconds=pytest_timeout_seconds,
                         stop_requested_callback=stop_cb,
                     )
                     _record_phase(
                         state,
-                        phase="skip_answer",
+                        phase="pytest",
                         attempt=attempt_num,
-                        status="passed" if skip_res.is_valid else "failed",
-                        is_valid=skip_res.is_valid,
-                        reason=skip_res.reason,
+                        status="passed" if test_res.is_valid else "failed",
+                        is_valid=test_res.is_valid,
+                        reason=test_res.reason,
                         task_dir=task_dir,
                         reports_base=reports_base,
-                        raw_output=skip_res.raw_output,
+                        raw_output=test_res.raw_output,
                     )
-                    test_res = skip_res
-            finally:
-                _cleanup_new_game_stacks(pre_stacks)
-        else:
-            test_res = TestResult(
-                is_valid=False,
-                reason="Skipped pytest because static CFN/AST validation failed",
-                task_id=state.task_id,
-                task_directory=str(task_dir),
+
+                    if test_res.is_valid:
+                        skip_res = run_task_pytest(
+                            state.task_id,
+                            task_dir,
+                            skip_answer=True,
+                            timeout_seconds=pytest_timeout_seconds,
+                            stop_requested_callback=stop_cb,
+                        )
+                        _record_phase(
+                            state,
+                            phase="skip_answer",
+                            attempt=attempt_num,
+                            status="passed" if skip_res.is_valid else "failed",
+                            is_valid=skip_res.is_valid,
+                            reason=skip_res.reason,
+                            task_dir=task_dir,
+                            reports_base=reports_base,
+                            raw_output=skip_res.raw_output,
+                        )
+                        test_res = skip_res
+                finally:
+                    _cleanup_new_game_stacks(pre_stacks)
+            elif validation.is_valid and review is not None and not review.passed:
+                test_res = TestResult(
+                    is_valid=False,
+                    reason=f"Fairness review rejected ({review.failure_stage}): {'; '.join(review.issues)}",
+                    task_id=state.task_id,
+                    task_directory=str(task_dir),
+                    raw_output=review.model_dump_json(indent=2),
+                )
+            else:
+                test_res = TestResult(
+                    is_valid=False,
+                    reason="Skipped pytest because static CFN/AST validation failed",
+                    task_id=state.task_id,
+                    task_directory=str(task_dir),
+                )
+
+            combined = CombinedValidationResult(
+                validation=validation,
+                test=test_res,
+                retry_count=attempt,
+                max_retries=state.max_retries,
+                target_topic=state.target_topic,
+                concept_description=state.concept_description,
+                difficulty=state.difficulty,
+                objective=state.objective,
             )
 
-        combined = CombinedValidationResult(
-            validation=validation,
-            test=test_res,
-            retry_count=attempt,
-            max_retries=state.max_retries,
-            target_topic=state.target_topic,
-            concept_description=state.concept_description,
-            difficulty=state.difficulty,
-            objective=state.objective,
-        )
+            if combined.should_keep or not combined.should_retry:
+                if not combined.should_keep and task_dir.exists():
+                    _move_to_unsuccessful(task_dir)
+                return combined
 
-        if combined.should_keep or not combined.should_retry:
-            if not combined.should_keep and task_dir.exists():
-                _move_to_unsuccessful(task_dir)
-            return combined
-
-        attempt += 1
-        fix_prompt = (
-            f"Fix AWS CloudFormation stateful Python task '{state.task_id}' in '{task_dir}'.\n"
-            f"Validation valid={validation.is_valid}: {validation.reason}\n"
-            f"Pytest valid={test_res.is_valid}: {test_res.reason}\n"
-            f"Output:\n{test_res.raw_output[-2500:]}"
-        )
-        _reset_agent_hooks(fixer_agent)
-        fixer_agent(fix_prompt)
+            attempt += 1
+            stage = classify_failure_stage(validation, test_res, review=review)
+            guidance = _STAGE_GUIDANCE.get(stage, _STAGE_GUIDANCE["general"])
+            fix_prompt = (
+                f"Fix AWS CloudFormation stateful Python task '{state.task_id}' in '{task_dir}'.\n"
+                f"Failure stage: {stage}\n"
+                f"Guidance: {guidance}\n"
+                f"Validation valid={validation.is_valid}: {validation.reason}\n"
+                f"Pytest/Review valid={test_res.is_valid}: {test_res.reason}\n"
+                f"Output:\n{test_res.raw_output[-2500:]}"
+            )
+            _reset_agent_hooks(fixer_agent)
+            fix_res = fixer_agent(fix_prompt)
+            if usage_tracker is not None:
+                usage_tracker.record_agent_result(
+                    task_id=state.task_id,
+                    role="fixer",
+                    phase="fix",
+                    attempt=attempt,
+                    model_id=_agent_model_id(fixer_agent, "fixer"),
+                    result=fix_res,
+                )
+    finally:
+        if usage_tracker is not None:
+            usage_tracker.write_task_trace(reports_base, state.task_id)
 
 
 async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
     """Run the full multi-iteration pure-Python AWS CloudFormation game rule builder."""
     cfg = config or WorkflowRuntimeConfig()
     started_at = datetime.now(timezone.utc).isoformat()
+    setup_strands_telemetry()
     idea_memory: TaskIdeasMemory = load_or_rebuild_memory()
     embedder = BedrockEmbedder()
     embedding_store = EmbeddingStore(idea_memory.memory_file.parent / "task_embeddings.json")
@@ -336,100 +485,106 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
     with GracefulStopController(cfg.stop_file) as stop_ctrl:
         mcp_client = create_filesystem_mcp_client()
         with mcp_client:
-            mcp_tools = mcp_client.list_tools_sync()
-            idea_agent = create_idea_agent(tools=mcp_tools)
-            generator_agent = create_generator_agent(mcp_tools=mcp_tools)
-            fixer_agent = create_fixer_agent(mcp_tools=mcp_tools)
+            with optional_aws_knowledge_tools(enabled=ENABLE_AWS_KNOWLEDGE_MCP) as aws_docs_tools:
+                fs_tools = mcp_client.list_tools_sync()
+                builder_tools = [*fs_tools, *aws_docs_tools]
+                idea_agent = create_idea_agent(tools=fs_tools)
+                generator_agent = create_generator_agent(mcp_tools=builder_tools)
+                fixer_agent = create_fixer_agent(mcp_tools=builder_tools)
+                reviewer_agent = create_reviewer_agent() if ENABLE_FAIRNESS_REVIEW else None
 
-            for iteration in range(1, cfg.iterations + 1):
-                if stop_ctrl.stop_requested:
-                    logger.info("Stop requested before iteration %d; exiting.", iteration)
-                    break
+                for iteration in range(1, cfg.iterations + 1):
+                    if stop_ctrl.stop_requested:
+                        logger.info("Stop requested before iteration %d; exiting.", iteration)
+                        break
 
-                try:
-                    preflight = run_aws_preflight_check()
-                    _reset_agent_hooks(idea_agent)
-                    used_ids = (
-                        collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
-                        | idea_memory.all_used_task_ids()
+                    try:
+                        preflight = run_aws_preflight_check()
+                        _reset_agent_hooks(idea_agent)
+                        used_ids = (
+                            collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
+                            | idea_memory.all_used_task_ids()
+                        )
+                        concept = await generate_task_idea(
+                            idea_agent,
+                            idea_memory,
+                            embedder=embedder,
+                            used_task_ids=used_ids,
+                            extra_task_roots=PATHS.extra_memory_roots,
+                        )
+                    except SessionExpiredError as exc:
+                        logger.error("AWS Academy 4-hour session expired: %s", exc)
+                        break
+                    except AwsConnectivityError as exc:
+                        logger.error("AWS connectivity preflight failed: %s", exc)
+                        break
+
+                    variation = concept.variations[0]
+                    task_dir = PATHS.game_root / variation.task_id
+                    task_dir_preexisting = task_dir.exists()
+                    pre_stacks = set(list_active_game_stacks("aws-game-"))
+                    usage_tracker = UsageTracker()
+                    state = InitialWorkflowState(
+                        target_topic=concept.concept,
+                        concept_description=concept.description,
+                        difficulty=variation.difficulty,
+                        objective=variation.objective,
+                        task_id=variation.task_id,
+                        task_directory=str(task_dir),
+                        max_retries=cfg.max_retries,
+                        iteration_number=iteration,
+                        workflow_started_at=started_at,
                     )
-                    concept = await generate_task_idea(
-                        idea_agent,
-                        idea_memory,
-                        embedder=embedder,
-                        used_task_ids=used_ids,
-                        extra_task_roots=PATHS.extra_memory_roots,
-                    )
-                except SessionExpiredError as exc:
-                    logger.error("AWS Academy 4-hour session expired: %s", exc)
-                    break
-                except AwsConnectivityError as exc:
-                    logger.error("AWS connectivity preflight failed: %s", exc)
-                    break
 
-                variation = concept.variations[0]
-                task_dir = PATHS.game_root / variation.task_id
-                task_dir_preexisting = task_dir.exists()
-                pre_stacks = set(list_active_game_stacks("aws-game-"))
-                state = InitialWorkflowState(
-                    target_topic=concept.concept,
-                    concept_description=concept.description,
-                    difficulty=variation.difficulty,
-                    objective=variation.objective,
-                    task_id=variation.task_id,
-                    task_directory=str(task_dir),
-                    max_retries=cfg.max_retries,
-                    iteration_number=iteration,
-                    workflow_started_at=started_at,
-                )
-
-                try:
-                    result = run_single_task_workflow(
-                        state,
-                        generator_agent=generator_agent,
-                        fixer_agent=fixer_agent,
-                        preflight_info=preflight,
-                        stop_controller=stop_ctrl,
-                        pytest_timeout_seconds=cfg.pytest_timeout_seconds,
-                    )
-                    if result.should_keep:
-                        idea_memory.record_success(concept, task_dir=task_dir)
-                        saved_entry = idea_memory.generated_ideas.get(concept.concept)
-                        if saved_entry is not None:
-                            embedding_store.get_or_compute(
+                    try:
+                        result = run_single_task_workflow(
+                            state,
+                            generator_agent=generator_agent,
+                            fixer_agent=fixer_agent,
+                            preflight_info=preflight,
+                            stop_controller=stop_ctrl,
+                            pytest_timeout_seconds=cfg.pytest_timeout_seconds,
+                            reviewer_agent=reviewer_agent,
+                            usage_tracker=usage_tracker,
+                        )
+                        if result.should_keep:
+                            idea_memory.record_success(concept, task_dir=task_dir)
+                            saved_entry = idea_memory.generated_ideas.get(concept.concept)
+                            if saved_entry is not None:
+                                embedding_store.get_or_compute(
+                                    concept.concept,
+                                    format_concept_for_embedding(saved_entry),
+                                    embedder,
+                                )
+                        else:
+                            reason = f"{result.validation.reason} | {result.test.reason}"
+                            is_permanent = any(
+                                tok in reason
+                                for tok in (
+                                    "restricted AWS Academy type",
+                                    "Unsupported AWS Academy",
+                                    "not allowed in Learner Lab",
+                                )
+                            )
+                            idea_memory.record_failure(
                                 concept.concept,
-                                format_concept_for_embedding(saved_entry),
-                                embedder,
+                                reason,
+                                permanent=is_permanent,
+                                concept=concept,
                             )
-                    else:
-                        reason = f"{result.validation.reason} | {result.test.reason}"
-                        is_permanent = any(
-                            tok in reason
-                            for tok in (
-                                "restricted AWS Academy type",
-                                "Unsupported AWS Academy",
-                                "not allowed in Learner Lab",
-                            )
+                    except AwsConnectivityError as exc:
+                        logger.error("Environment failure in iteration %d: %s", iteration, exc)
+                        _cleanup_new_game_stacks(pre_stacks)
+                        _quarantine_environment_failure(task_dir, str(exc))
+                        idea_memory.remove_concept(concept.concept)
+                    except (WorkflowStopRequested, SessionExpiredError) as exc:
+                        logger.warning("Iteration %d interrupted: %s", iteration, exc)
+                        _cleanup_new_game_stacks(pre_stacks)
+                        _cleanup_interrupted_local_artifacts(
+                            task_dir, task_dir_preexisting=task_dir_preexisting
                         )
-                        idea_memory.record_failure(
-                            concept.concept,
-                            reason,
-                            permanent=is_permanent,
-                            concept=concept,
-                        )
-                except AwsConnectivityError as exc:
-                    logger.error("Environment failure in iteration %d: %s", iteration, exc)
-                    _cleanup_new_game_stacks(pre_stacks)
-                    _quarantine_environment_failure(task_dir, str(exc))
-                    idea_memory.remove_concept(concept.concept)
-                except (WorkflowStopRequested, SessionExpiredError) as exc:
-                    logger.warning("Iteration %d interrupted: %s", iteration, exc)
-                    _cleanup_new_game_stacks(pre_stacks)
-                    _cleanup_interrupted_local_artifacts(
-                        task_dir, task_dir_preexisting=task_dir_preexisting
-                    )
-                    idea_memory.remove_concept(concept.concept)
-                    break
+                        idea_memory.remove_concept(concept.concept)
+                        break
 
 
 def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:

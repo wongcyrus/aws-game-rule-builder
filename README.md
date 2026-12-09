@@ -17,12 +17,19 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 1. **Account A — Generator / AI Account (`STRANDS_AWS_*`)**: Runs Bedrock inference on your host profile with per-role models:
    - **Idea Agent (`STRANDS_IDEA_MODEL_ID`)**: `us.amazon.nova-2-lite-v1:0` (`4096` max tokens) — structured concept JSON (`AwsTaskConcept`).
    - **Generator Agent (`STRANDS_GENERATOR_MODEL_ID`)**: `qwen.qwen3-coder-next` (`8192` max tokens) — multi-file CFN, Markdown, and `boto3` test authoring.
-   - **Fixer Agent (`STRANDS_FIXER_MODEL_ID`)**: `us.moonshotai.kimi-k3` (`12000` max tokens; `temperature` is automatically omitted as required by Bedrock Converse for Kimi K3) — targeted diagnosis and patching.
+   - **Fixer Agent (`STRANDS_FIXER_MODEL_ID`)**: `us.moonshotai.kimi-k3` (`12000` max tokens; `temperature` is automatically omitted as required by Bedrock Converse for Kimi K3) — targeted fault-isolated diagnosis and patching.
+   - **Reviewer Agent (`STRANDS_REVIEWER_MODEL_ID`)**: `us.moonshotai.kimi-k3` (`8192` max tokens, read-only isolated agent) — audits alignment between `instruction.md`, CFN templates, and `test_05_check.py` via Pydantic structured output (`TaskFairnessReview`).
    - **Embeddings (`STRANDS_EMBEDDING_MODEL_ID`)**: `amazon.titan-embed-text-v2:0` (512 dimensions, normalized) — semantic similarity deduplication.
 2. **Account B — Verification Account (`AWS_TEST_CONFIG_PATH` / `ACADEMY_AWS_*`)**: Isolated 4-hour AWS Academy Learner Lab session credentials for preflight checks, CFN stack deploy/cleanup, and live `pytest` + `SKIP_ANSWER_TESTS=True` negative proof. For non-Academy AWS accounts, set `LAB_ROLE_ARN` or `AWS_GAME_ROLE_ARN` to override the default `arn:aws:iam::<account_id>:role/LabRole`.
 
-## Validation, Portability & Learner Lab Guardrails
+## Validation, Grounding, Fairness & Telemetry
 
+- **Official AWS Documentation Grounding (`agents/mcp_tools.py`)**:
+  - When `ENABLE_AWS_KNOWLEDGE_MCP=true` (default), Generator and Fixer load `aws___search_documentation` and `aws___read_documentation` from `https://knowledge-mcp.global.api.aws` via Streamable HTTP MCP and use Strands `ContextOffloader` (`max_result_tokens=2500`, `preview_tokens=1000`) to prevent large doc reads from bloating agent context.
+- **Isolated Fairness & Contract Reviewer (`agents/aws_task_reviewer_agent.py`)**:
+  - When `ENABLE_FAIRNESS_REVIEW=true` (default), `TaskFairnessReviewerAgent` runs read-only before AWS CloudFormation deployment to verify `instruction.md`, CFN templates, and `test_05_check.py` match (`undocumented_assertions`, `untested_requirements`, `student_solvable_via_console`, no hallucinated external ARNs). Rejections short-circuit expensive AWS deploy time and route targeted feedback (`instruction`, `cfn`, `check_test`) to the Fixer.
+- **Strands OpenTelemetry & Token/Cost Trace Accounting (`workflow/telemetry.py`)**:
+  - Enables Strands OTLP/console exporters when `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `STRANDS_TRACE_CONSOLE=1` is set, and writes per-task `EventLoopMetrics` token traces to `reports/artifacts/<task_id>/usage_trace.json`.
 - **Local Static CFN Validation**:
   - Multi-region `cfn-lint` (`us-east-1`, `us-west-2`), 51,200-byte inline `TemplateBody` limit, YAML/Jinja2 syntax checks, and unused CFN `Parameters` detection.
   - Both Generator and Fixer agents have the `@tool validate_cfn_local` tool to self-check `setup.cfn.yaml` / `answer.cfn.yaml` before finishing a turn.
@@ -49,7 +56,9 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 | `STRANDS_IDEA_MODEL_ID` / `STRANDS_IDEA_MAX_TOKENS` | Idea agent model (`us.amazon.nova-2-lite-v1:0`, `4096`) |
 | `STRANDS_GENERATOR_MODEL_ID` / `STRANDS_GENERATOR_MAX_TOKENS` | Generator agent model (`qwen.qwen3-coder-next`, `8192`) |
 | `STRANDS_FIXER_MODEL_ID` / `STRANDS_FIXER_MAX_TOKENS` | Fixer agent model (`us.moonshotai.kimi-k3`, `12000`) |
+| `STRANDS_REVIEWER_MODEL_ID` / `STRANDS_REVIEWER_MAX_TOKENS` | Isolated Fairness Reviewer model (`us.moonshotai.kimi-k3`, `8192`) |
 | `STRANDS_EMBEDDING_MODEL_ID` | Bedrock embedding model (`amazon.titan-embed-text-v2:0`) |
+| `ENABLE_AWS_KNOWLEDGE_MCP` / `ENABLE_FAIRNESS_REVIEW` | Feature toggles (`true`/`false`) for AWS Knowledge MCP docs and isolated fairness review |
 | `AWS_TEST_CONFIG_PATH` | Path to Account B 4-hour session JSON (`awsTestConfig.json`) |
 | `AWS_RULE_TESTS_ROOT`, `AWS_RULE_GAME_NAME`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_UNSUCCESSFUL_ROOT` | External rule repo target directories |
 | `AWS_RULE_EXTRA_MEMORY_ROOTS` | Optional colon-separated sibling test roots scanned for curriculum coverage |

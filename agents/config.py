@@ -118,6 +118,8 @@ class StrandsModelConfig:
     idea_max_tokens: int | None = None
     generator_max_tokens: int | None = None
     fixer_max_tokens: int | None = None
+    reviewer_model_id: str | None = None
+    reviewer_max_tokens: int | None = None
     embedding_model_id: str = "amazon.titan-embed-text-v2:0"
 
     def create_boto_session(self) -> boto3.Session:
@@ -172,6 +174,11 @@ class StrandsModelConfig:
             return self.create_model(
                 model_id=self.fixer_model_id or self.model_id,
                 max_tokens=self.fixer_max_tokens or self.max_tokens,
+            )
+        if normalized == "reviewer":
+            return self.create_model(
+                model_id=self.reviewer_model_id or self.fixer_model_id or self.model_id,
+                max_tokens=self.reviewer_max_tokens or 8192,
             )
         return self.create_model()
 
@@ -289,10 +296,23 @@ STRANDS_CONFIG = StrandsModelConfig(
     idea_max_tokens=int(_optional_env("STRANDS_IDEA_MAX_TOKENS", "4096")),
     generator_max_tokens=int(_optional_env("STRANDS_GENERATOR_MAX_TOKENS", "8192")),
     fixer_max_tokens=int(_optional_env("STRANDS_FIXER_MAX_TOKENS", "12000")),
+    reviewer_model_id=_optional_env("STRANDS_REVIEWER_MODEL_ID", "us.moonshotai.kimi-k3"),
+    reviewer_max_tokens=int(_optional_env("STRANDS_REVIEWER_MAX_TOKENS", "8192")),
     embedding_model_id=_optional_env(
         "STRANDS_EMBEDDING_MODEL_ID", "amazon.titan-embed-text-v2:0"
     ),
 )
+
+ENABLE_AWS_KNOWLEDGE_MCP = _optional_env("ENABLE_AWS_KNOWLEDGE_MCP", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+ENABLE_FAIRNESS_REVIEW = _optional_env("ENABLE_FAIRNESS_REVIEW", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 ACADEMY_CONFIG = load_academy_session_config()
 

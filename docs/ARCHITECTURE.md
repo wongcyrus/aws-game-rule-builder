@@ -10,8 +10,9 @@
 | - Deduplication   (titan-embed-text-v2:0)    |      | - Preflight (STS, CFN, allowed region)    |
 | - Generator Agent (qwen.qwen3-coder-next)    | ---> | - Deploy Setup & Answer CFN Stacks        |
 | - Fixer Agent     (us.moonshotai.kimi-k3)    |      | - Live Pytest (`test_01`..`test_06`)      |
-| - Tools: MCP Filesystem + validate_cfn_local |      | - JUnit Skip-Answer Negative Proof        |
-| - Guards: LoggingToolHooks + Static Gate     |      | - Auto Cleanup (`aws-game-*` stacks)      |
+| - Fairness Review (us.moonshotai.kimi-k3)    |      | - JUnit Skip-Answer Negative Proof        |
+| - Tools: FS MCP + Knowledge MCP + validate   |      | - Auto Cleanup (`aws-game-*` stacks)      |
+| - Plugins/Guards: ContextOffloader, Hooks    |      |                                           |
 +----------------------------------------------+      +-------------------------------------------+
                        |                                                   ^
                        v                                                   |
@@ -23,14 +24,18 @@
 - Credentials for Account A (`STRANDS_*`) and Account B (`awsTestConfig.json` / `ACADEMY_AWS_*`) are strictly isolated into separate `boto3.Session` instances in `agents/config.py`.
 - Account B identifiers (`account_id`, `region`, `lab_role_arn`) are resolved only at runtime inside preflight and the rule repo's `conftest.py` — they are never leaked into LLM generation prompts.
 
-## 2. Role-Based Model Configuration & Tool Guards (`agents/`)
+## 2. Role-Based Model Configuration, Grounding & Tool Guards (`agents/`)
 
 - **`agents/config.py`**:
   - `StrandsModelConfig.create_model_for_role(role)` selects per-role models and token limits:
     - `idea` → `us.amazon.nova-2-lite-v1:0` (`max_tokens=4096`)
     - `generator` → `qwen.qwen3-coder-next` (`max_tokens=8192`)
     - `fixer` → `us.moonshotai.kimi-k3` (`max_tokens=12000`)
+    - `reviewer` → `us.moonshotai.kimi-k3` (`max_tokens=8192`, read-only `TaskFairnessReviewer`)
   - `_model_supports_temperature()` automatically omits the `temperature` parameter for reasoning models (`kimi-k3`, `deepseek.r1`) that reject it in Bedrock Converse.
+- **`agents/mcp_tools.py` & `ContextOffloader`**:
+  - Connects both stdio Filesystem MCP (`@modelcontextprotocol/server-filesystem`) and optional Streamable HTTP AWS Knowledge MCP (`https://knowledge-mcp.global.api.aws`, filtering `aws___search_documentation` and `aws___read_documentation`).
+  - Generator and Fixer attach Strands `ContextOffloader(InMemoryStorage(), max_result_tokens=2500, preview_tokens=1000)` so large AWS documentation payloads do not overflow model context.
 - **`agents/logging_middleware.py`**:
   - `LoggingToolHooks(HookProvider)` caps identical consecutive calls (`max_identical_calls=2`), caps total per-turn calls (`max_tool_calls=25`), and cancels no-op `edit_file` calls (`oldText == newText`) to prevent tool loops.
 
@@ -65,13 +70,14 @@ Both `aws-game-rule-sample` and `aws-game-rule-private` carry identical self-con
 
 1. **Preflight (`workflow/preflight.py`)**: Verifies Account B region (`us-east-1` / `us-west-2`), STS identity, CloudFormation `ListStacks`, and resolves `LabRole` (raises `SessionExpiredError` if the 4-hour token expired).
 2. **Idea + Deduplication (`workflow/idea_generator.py`)**: Generates a novel `AwsTaskConcept` using `us.amazon.nova-2-lite-v1:0` and `BedrockEmbedder`.
-3. **Generate + Local Self-Check (`agents/aws_task_generator_agent.py`)**: `qwen.qwen3-coder-next` writes all 11 files via MCP tools and validates CFN templates locally with `@tool validate_cfn_local`.
+3. **Generate + Local Self-Check (`agents/aws_task_generator_agent.py`)**: `qwen.qwen3-coder-next` writes all 11 files via MCP tools, consults AWS Knowledge MCP docs when needed, and validates CFN templates locally with `@tool validate_cfn_local`.
 4. **Static Gate (`agents/aws_task_validator.py`, `agents/academy_policy.py`)**: Enforces file completeness, `session.json` schema/randomization, `json_input` key existence, Python AST, Jinja2 syntax, student-facing `instruction.md`, `concept.md` leak checks, zero-hardcoding portability checks, inline CFN size <= 51,200 bytes, unused `Parameters`, multi-region `cfn-lint` (`us-east-1`, `us-west-2`), and Learner Lab policies.
-5. **Live Pytest + JUnit Skip-Answer (`agents/pytest_runner.py`)**: Snapshots active `aws-game-*` stacks, runs `test_01`–`test_06` against Account B, then re-runs with `SKIP_ANSWER_TESTS=True` + `--junitxml` to verify `test_03_answer.py` skipped **and** `test_05_check.py` failed.
-6. **Fix / Quarantine / Cleanup (`agents/aws_task_fixer_agent.py`)**: On any static or runtime failure, `us.moonshotai.kimi-k3` patches broken files up to `max_retries` (with local `validate_cfn_local` re-checks), cleans up newly created CFN stacks in `finally:`, moves exhausted failures to `unsuccessful/<game>/`, quarantines connectivity failures to `environment_failed/`, and logs phase metrics to `reports/workflow_phase_summary.csv`.
+5. **Isolated Fairness Review (`agents/aws_task_reviewer_agent.py`)**: Read-only `TaskFairnessReviewerAgent` returns Pydantic-validated `TaskFairnessReview`; rejects undocumented assertions or uncreated external ARNs before AWS deployment (`ENABLE_FAIRNESS_REVIEW=true`).
+6. **Live Pytest + JUnit Skip-Answer (`agents/pytest_runner.py`)**: Snapshots active `aws-game-*` stacks, runs `test_01`–`test_06` against Account B, then re-runs with `SKIP_ANSWER_TESTS=True` + `--junitxml` to verify `test_03_answer.py` skipped **and** `test_05_check.py` failed.
+7. **Fault-Isolated Fix / Quarantine / Telemetry (`workflow/runner.py`, `workflow/telemetry.py`)**: Classifies failure stage (`instruction`, `cfn`, `check_test`, or `general`) so `us.moonshotai.kimi-k3` repairs broken artifacts cleanly up to `max_retries`; cleans up `aws-game-*` stacks in `finally:`, exports OTel spans when configured, and writes `EventLoopMetrics` usage traces to `reports/artifacts/<task_id>/usage_trace.json`.
 
 ## 6. Repository Module Layout
 
-- `agents/`: `academy_policy.py`, `aws_agent.py`, `aws_task_fixer_agent.py`, `aws_task_generator_agent.py`, `aws_task_idea_agent.py`, `aws_task_validator.py`, `config.py`, `filesystem_agent.py`, `logging_middleware.py`, `mcp_tools.py`, `pytest_runner.py`, `task_dedup.py`, `task_ideas_memory_rebuilder.py`
-- `workflow/`: `builder.py`, `cfn_lifecycle.py`, `idea_generator.py`, `models.py`, `preflight.py`, `reporting.py`, `runner.py`, `selectors.py`
-- `unit_tests/`: 14 pytest suites covering config, policy, validators, CFN lifecycle, middleware, runner, memory, and deduplication
+- `agents/`: `academy_policy.py`, `aws_agent.py`, `aws_task_fixer_agent.py`, `aws_task_generator_agent.py`, `aws_task_idea_agent.py`, `aws_task_reviewer_agent.py`, `aws_task_validator.py`, `config.py`, `filesystem_agent.py`, `logging_middleware.py`, `mcp_tools.py`, `pytest_runner.py`, `task_dedup.py`, `task_ideas_memory_rebuilder.py`
+- `workflow/`: `builder.py`, `cfn_lifecycle.py`, `idea_generator.py`, `models.py`, `preflight.py`, `reporting.py`, `runner.py`, `selectors.py`, `telemetry.py`
+- `unit_tests/`: 16 pytest suites covering config, policy, validators, fairness reviewer, telemetry, CFN lifecycle, middleware, runner, memory, and deduplication

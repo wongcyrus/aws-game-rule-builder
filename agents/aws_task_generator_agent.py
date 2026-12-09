@@ -2,6 +2,7 @@
 from typing import Any
 
 from strands import Agent
+from strands.vended_plugins.context_offloader import ContextOffloader, InMemoryStorage
 
 from agents.academy_policy import format_concise_policy_prompt
 from agents.aws_task_validator import validate_cfn_local
@@ -18,6 +19,7 @@ def get_generator_instructions() -> str:
         "- ALWAYS use `write_file` (NEVER `edit_file`) with ABSOLUTE paths.\n"
         "- After writing `setup.cfn.yaml` and `answer.cfn.yaml`, call `validate_cfn_local(task_directory, 'answer.cfn.yaml')` "
         "(and `'setup.cfn.yaml'` when non-empty) to catch CFN syntax, schema, Academy policy, and portability errors locally before finishing.\n"
+        "- When `aws___search_documentation` / `aws___read_documentation` tools are available, query official AWS documentation to verify exact CloudFormation resource properties, defaults, and service constraints rather than guessing.\n"
         f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
         f"- Task directory (pre-created): {PATHS.game_root}/XXX_task_name/\n\n"
         + format_concise_policy_prompt()
@@ -112,12 +114,20 @@ def create_generator_agent(
     """Create the stateful Python AWS CloudFormation task generator Strands Agent."""
     resolved_model = model or STRANDS_CONFIG.create_model_for_role("generator")
     tool_hooks = hooks or LoggingToolHooks(max_tool_calls=25, max_identical_calls=2)
+    offloader = ContextOffloader(
+        storage=InMemoryStorage(),
+        max_result_tokens=2500,
+        preview_tokens=1000,
+        include_retrieval_tool=False,
+    )
     agent = Agent(
         name="AwsTaskGeneratorAgent",
         model=resolved_model,
         system_prompt=get_generator_instructions(),
         tools=[*mcp_tools, validate_cfn_local],
+        plugins=[offloader],
         hooks=[tool_hooks],
+        trace_attributes={"workflow.role": "generator"},
     )
     agent.tool_hooks = tool_hooks  # type: ignore[attr-defined]
     return agent

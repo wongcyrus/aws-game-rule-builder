@@ -1,13 +1,17 @@
 from unittest.mock import MagicMock
 
 from strands.models import Model
+from strands.tools.mcp import MCPClient
+from strands.vended_plugins.context_offloader import ContextOffloader
 
 from agents.aws_agent import create_aws_agent
 from agents.aws_task_fixer_agent import create_fixer_agent
 from agents.aws_task_generator_agent import create_generator_agent
 from agents.aws_task_idea_agent import create_idea_agent
+from agents.aws_task_reviewer_agent import TaskFairnessReview, create_reviewer_agent
 from agents.filesystem_agent import create_filesystem_agent
 from agents.logging_middleware import LoggingToolHooks
+from agents.mcp_tools import AWS_KNOWLEDGE_MCP_URL, create_aws_knowledge_mcp_client, optional_aws_knowledge_tools
 
 
 class DummyModel(Model):
@@ -33,22 +37,34 @@ def test_strands_agent_factories_create_agents():
     idea = create_idea_agent(model=dummy_model)
     gen = create_generator_agent(mcp_tools=fake_mcp_tools, model=dummy_model)
     fixer = create_fixer_agent(mcp_tools=fake_mcp_tools, model=dummy_model)
+    reviewer = create_reviewer_agent(model=dummy_model)
     aws = create_aws_agent(model=dummy_model)
     fs = create_filesystem_agent(mcp_tools=fake_mcp_tools, model=dummy_model)
 
     assert idea.name == "AwsTaskIdeaAgent"
     assert gen.name == "AwsTaskGeneratorAgent"
     assert fixer.name == "AwsTaskFixerAgent"
+    assert reviewer.name == "TaskFairnessReviewerAgent"
+    assert reviewer._default_structured_output_model is TaskFairnessReview
     assert aws.name == "AwsCfnAgent"
     assert fs.name == "FileSystemAgent"
     assert isinstance(gen.tool_hooks, LoggingToolHooks)
     assert isinstance(fixer.tool_hooks, LoggingToolHooks)
+    assert any(isinstance(p, ContextOffloader) for p in gen._plugin_registry._plugins.values())
+    assert any(isinstance(p, ContextOffloader) for p in fixer._plugin_registry._plugins.values())
     assert "Forbidden CFN types" in gen.system_prompt
     assert "LabRoleArn" in gen.system_prompt
     assert "test_05_check.py" in gen.system_prompt
     assert "student-facing" in gen.system_prompt
     assert "ZERO-HARDCODING & MULTI-ACCOUNT PORTABILITY" in gen.system_prompt
+    assert "aws___search_documentation" in gen.system_prompt
     assert "student-facing" in fixer.system_prompt
     assert "Unused CFN Parameters" in fixer.system_prompt
     assert "validate_cfn_local" in gen.system_prompt
     assert "validate_cfn_local" in fixer.system_prompt
+    assert "aws___search_documentation" in fixer.system_prompt
+
+    knowledge_client = create_aws_knowledge_mcp_client(AWS_KNOWLEDGE_MCP_URL)
+    assert isinstance(knowledge_client, MCPClient)
+    with optional_aws_knowledge_tools(enabled=False) as tools_disabled:
+        assert tools_disabled == []

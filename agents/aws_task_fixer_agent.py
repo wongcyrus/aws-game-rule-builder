@@ -2,6 +2,7 @@
 from typing import Any
 
 from strands import Agent
+from strands.vended_plugins.context_offloader import ContextOffloader, InMemoryStorage
 
 from agents.academy_policy import format_concise_policy_prompt
 from agents.aws_task_validator import validate_cfn_local
@@ -18,6 +19,7 @@ def get_fixer_instructions() -> str:
         "- ALWAYS use `write_file` with the COMPLETE updated file content and an ABSOLUTE path.\n"
         "- NEVER use `edit_file` — full `write_file` prevents partial-match loops.\n"
         "- After updating `setup.cfn.yaml` or `answer.cfn.yaml`, call `validate_cfn_local(task_directory, filename)` to verify the CFN fix locally before finishing.\n"
+        "- When `aws___search_documentation` / `aws___read_documentation` tools are available, query official AWS documentation to verify exact CloudFormation resource properties, defaults, and service constraints rather than guessing.\n"
         f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
         "- Rewrite ONLY the broken file(s).\n\n"
         + format_concise_policy_prompt()
@@ -50,12 +52,20 @@ def create_fixer_agent(
     """Create the stateful Python AWS CloudFormation task fixer Strands Agent."""
     resolved_model = model or STRANDS_CONFIG.create_model_for_role("fixer")
     tool_hooks = hooks or LoggingToolHooks(max_tool_calls=25, max_identical_calls=2)
+    offloader = ContextOffloader(
+        storage=InMemoryStorage(),
+        max_result_tokens=2500,
+        preview_tokens=1000,
+        include_retrieval_tool=False,
+    )
     agent = Agent(
         name="AwsTaskFixerAgent",
         model=resolved_model,
         system_prompt=get_fixer_instructions(),
         tools=[*mcp_tools, validate_cfn_local],
+        plugins=[offloader],
         hooks=[tool_hooks],
+        trace_attributes={"workflow.role": "fixer"},
     )
     agent.tool_hooks = tool_hooks  # type: ignore[attr-defined]
     return agent
