@@ -313,6 +313,11 @@ ENABLE_FAIRNESS_REVIEW = _optional_env("ENABLE_FAIRNESS_REVIEW", "true").lower()
     "true",
     "yes",
 }
+ENABLE_WRONG_ANSWER_CHECK = _optional_env("ENABLE_WRONG_ANSWER_CHECK", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
 
 ACADEMY_CONFIG = load_academy_session_config()
 

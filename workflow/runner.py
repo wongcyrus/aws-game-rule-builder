@@ -22,6 +22,7 @@ from agents.aws_task_validator import validate_task_directory
 from agents.config import (
     ENABLE_AWS_KNOWLEDGE_MCP,
     ENABLE_FAIRNESS_REVIEW,
+    ENABLE_WRONG_ANSWER_CHECK,
     PATHS,
     STRANDS_CONFIG,
 )
@@ -256,12 +257,21 @@ def classify_failure_stage(
         return "general"
 
     runtime_text = f"{test_res.reason}\n{test_res.raw_output}"
+    if "falsely PASSED on wrong_answer.cfn.yaml" in runtime_text:
+        return "check_test"
     if any(
         tok in runtime_text
-        for tok in ("CreateStack", "CREATE_FAILED", "ROLLBACK", "setup.cfn.yaml", "answer.cfn.yaml")
+        for tok in (
+            "CreateStack",
+            "CREATE_FAILED",
+            "ROLLBACK",
+            "setup.cfn.yaml",
+            "answer.cfn.yaml",
+            "wrong_answer.cfn.yaml",
+        )
     ):
         return "cfn"
-    if any(tok in runtime_text for tok in ("test_05_check.py", "skip-answer", "AssertionError")):
+    if any(tok in runtime_text for tok in ("test_05_check.py", "skip-answer", "wrong-answer", "AssertionError")):
         return "check_test"
     return "general"
 
@@ -276,9 +286,9 @@ _STAGE_GUIDANCE = {
         "unused parameters, portability, or uncreated external ARNs, and run `validate_cfn_local`."
     ),
     "check_test": (
-        "Focus on `test_05_check.py` (and its alignment with `instruction.md` and `answer.cfn.yaml`): "
+        "Focus on `test_05_check.py` (and its alignment with `instruction.md`, `answer.cfn.yaml`, and `wrong_answer.cfn.yaml`): "
         "pass `region_name=json_input['aws_region']`, match `session.json` variables, verify live AWS properties via `boto3`, "
-        "and ensure it fails when `test_03_answer.py` is skipped."
+        "ensure it fails when `test_03_answer.py` is skipped, AND fails when `wrong_answer.cfn.yaml` is deployed."
     ),
     "general": "Inspect the failing file(s) and apply minimal targeted fixes via `write_file`.",
 }
@@ -416,6 +426,31 @@ def run_single_task_workflow(
                             raw_output=skip_res.raw_output,
                         )
                         test_res = skip_res
+
+                    if (
+                        test_res.is_valid
+                        and ENABLE_WRONG_ANSWER_CHECK
+                        and (task_dir / "wrong_answer.cfn.yaml").exists()
+                    ):
+                        wrong_res = run_task_pytest(
+                            state.task_id,
+                            task_dir,
+                            wrong_answer=True,
+                            timeout_seconds=pytest_timeout_seconds,
+                            stop_requested_callback=stop_cb,
+                        )
+                        _record_phase(
+                            state,
+                            phase="wrong_answer",
+                            attempt=attempt_num,
+                            status="passed" if wrong_res.is_valid else "failed",
+                            is_valid=wrong_res.is_valid,
+                            reason=wrong_res.reason,
+                            task_dir=task_dir,
+                            reports_base=reports_base,
+                            raw_output=wrong_res.raw_output,
+                        )
+                        test_res = wrong_res
                 finally:
                     _cleanup_new_game_stacks(pre_stacks)
             elif validation.is_valid and review is not None and not review.passed:

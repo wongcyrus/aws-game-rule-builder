@@ -33,6 +33,9 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
   - Enables Strands OTLP/console exporters when `OTEL_EXPORTER_OTLP_ENDPOINT`, `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`, or `STRANDS_TRACE_CONSOLE=1` is set.
   - Fetches live on-demand Bedrock per-1M-token rates from the AWS Price List API (`pricing:GetProducts` in `us-east-1`, cached in memory with static fallback rates) to calculate per-call and per-task USD spend across `input`, `output`, `cache_read`, and `cache_write` tokens, writing `usage_trace.json` under `reports/artifacts/<task_id>/`.
   - Run `.venv/bin/python scripts/bedrock_cost_report.py --days 7` to reconcile against actual billed Account A charges via AWS Cost Explorer (`ce:GetCostAndUsage`, excluding Credits/Refunds).
+- **Negative Near-Miss Verification (`wrong_answer.cfn.yaml`, `ENABLE_WRONG_ANSWER_CHECK=true`)**:
+  - In addition to verifying `test_05_check.py` fails when `SKIP_ANSWER_TESTS=True` (empty account), newly generated tasks include a deployable near-miss `wrong_answer.cfn.yaml` (same resource names/types, intentionally wrong property).
+  - The static validator ensures `wrong_answer.cfn.yaml` passes `cfn-lint`/Academy/portability checks and differs from `answer.cfn.yaml`; the runtime runner then deploys `wrong_answer.cfn.yaml` (`ANSWER_TEMPLATE_FILE=wrong_answer.cfn.yaml`) and asserts `test_03_answer.py` **PASSES**, `test_05_check.py` **FAILS**, and `test_06_cleanup.py` **PASSES**—routing weak graders automatically to the Fixer.
 - **Local Static CFN Validation**:
   - Multi-region `cfn-lint` (`us-east-1`, `us-west-2`), 51,200-byte inline `TemplateBody` limit, YAML/Jinja2 syntax checks, and unused CFN `Parameters` detection.
   - Both Generator and Fixer agents have the `@tool validate_cfn_local` tool to self-check `setup.cfn.yaml` / `answer.cfn.yaml` before finishing a turn.
@@ -61,7 +64,7 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 | `STRANDS_FIXER_MODEL_ID` / `STRANDS_FIXER_MAX_TOKENS` | Fixer agent model (`us.moonshotai.kimi-k3`, `12000`) |
 | `STRANDS_REVIEWER_MODEL_ID` / `STRANDS_REVIEWER_MAX_TOKENS` | Isolated Fairness Reviewer model (`us.moonshotai.kimi-k3`, `8192`) |
 | `STRANDS_EMBEDDING_MODEL_ID` | Bedrock embedding model (`amazon.titan-embed-text-v2:0`) |
-| `ENABLE_AWS_KNOWLEDGE_MCP` / `ENABLE_FAIRNESS_REVIEW` | Feature toggles (`true`/`false`) for AWS Knowledge MCP docs and isolated fairness review |
+| `ENABLE_AWS_KNOWLEDGE_MCP` / `ENABLE_FAIRNESS_REVIEW` / `ENABLE_WRONG_ANSWER_CHECK` | Feature toggles (`true`/`false`) for AWS Knowledge MCP docs, isolated fairness review, and `wrong_answer.cfn.yaml` negative testing |
 | `AWS_TEST_CONFIG_PATH` | Path to Account B 4-hour session JSON (`awsTestConfig.json`) |
 | `AWS_RULE_TESTS_ROOT`, `AWS_RULE_GAME_NAME`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_UNSUCCESSFUL_ROOT` | External rule repo target directories |
 | `AWS_RULE_EXTRA_MEMORY_ROOTS` | Optional colon-separated sibling test roots scanned for curriculum coverage |

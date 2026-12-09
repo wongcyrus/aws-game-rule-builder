@@ -22,7 +22,7 @@ _FAKE_AMI_RE = re.compile(r"\bami-(?:0abcdef|12345|012345|xxxxxxxx)[0-9a-zA-Z]*\
 _JSON_INPUT_KEY_RE = re.compile(r"""\bjson_input\[['"]([a-zA-Z0-9_]+)['"]\]""")
 _TEST_HARNESS_REF_RE = re.compile(
     r"\btest_0[1-6]_[a-z_]+\.py\b|\b(?:deploy_setup|wait_setup_ready|deploy_answer|delete_task_stacks)\b|"
-    r"\b(?:setup|answer)\.cfn\.yaml\b|\bsession\.json\b|\banswer_stack_name\b|\bpytest\b",
+    r"\b(?:setup|answer|wrong_answer)\.cfn\.yaml\b|\bsession\.json\b|\banswer_stack_name\b|\bpytest\b",
     re.IGNORECASE,
 )
 _HARDCODED_ACCOUNT_ID_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
@@ -535,6 +535,31 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
             allow_empty=False,
         )
     )
+
+    wrong_answer_path = task_dir / "wrong_answer.cfn.yaml"
+    if wrong_answer_path.exists():
+        errors.extend(
+            _validate_cfn_file(
+                wrong_answer_path,
+                context,
+                VALIDATION_CONFIG.restricted_cfn_resource_types,
+                allow_empty=False,
+            )
+        )
+        ans_norm = "\n".join(
+            line.strip()
+            for line in (task_dir / "answer.cfn.yaml").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        wrong_norm = "\n".join(
+            line.strip()
+            for line in wrong_answer_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        if wrong_norm == ans_norm:
+            errors.append(
+                "wrong_answer.cfn.yaml must differ from answer.cfn.yaml by intentionally misconfiguring a required property"
+            )
 
     if errors:
         return ValidationResult(

@@ -90,8 +90,73 @@ def _detect_skip_answer_outcome(junit_path: Path | None, raw_output: str) -> tup
     return junit_03 or raw_03, junit_05 or raw_05
 
 
-def _save_test_output(task_dir: Path, output: str, skip_answer: bool) -> Path:
-    filename = "no_answer_test_result.txt" if skip_answer else "test_result.txt"
+def _parse_wrong_answer_junit(junit_path: Path) -> tuple[bool, bool, bool]:
+    """Return (test_03_passed, test_05_failed, test_06_passed) from JUnit XML."""
+    tree = ET.parse(junit_path)
+    root = tree.getroot()
+    test_03_passed = False
+    test_05_failed = False
+    test_06_passed = False
+
+    for testcase in root.iter("testcase"):
+        context = " ".join(
+            filter(
+                None,
+                [
+                    testcase.attrib.get("file"),
+                    testcase.attrib.get("classname"),
+                    testcase.attrib.get("name"),
+                ],
+            )
+        )
+        has_failure_or_error = (
+            testcase.find("failure") is not None or testcase.find("error") is not None
+        )
+        has_skipped = testcase.find("skipped") is not None
+        passed_case = not has_failure_or_error and not has_skipped
+        if "test_03_answer" in context and passed_case:
+            test_03_passed = True
+        if "test_05_check" in context and has_failure_or_error:
+            test_05_failed = True
+        if "test_06_cleanup" in context and passed_case:
+            test_06_passed = True
+
+    return test_03_passed, test_05_failed, test_06_passed
+
+
+def _parse_wrong_answer_raw_output(raw_output: str) -> tuple[bool, bool, bool]:
+    """Fallback parser for wrong-answer pytest stdout/stderr."""
+    test_03_passed = bool(re.search(r"test_03_answer\.py::[^\n]*\sPASSED\b", raw_output))
+    test_05_failed = bool(
+        re.search(r"FAILED\s+[^\n]*test_05_check\.py::", raw_output)
+        or re.search(r"test_05_check\.py::[^\n]*\sFAILED\b", raw_output)
+    )
+    test_06_passed = bool(re.search(r"test_06_cleanup\.py::[^\n]*\sPASSED\b", raw_output))
+    return test_03_passed, test_05_failed, test_06_passed
+
+
+def _detect_wrong_answer_outcome(
+    junit_path: Path | None, raw_output: str
+) -> tuple[bool, bool, bool]:
+    j03, j05, j06 = False, False, False
+    if junit_path is not None and junit_path.exists():
+        try:
+            j03, j05, j06 = _parse_wrong_answer_junit(junit_path)
+        except Exception as exc:
+            logger.warning("Failed to parse JUnit XML %s: %s", junit_path, exc)
+    r03, r05, r06 = _parse_wrong_answer_raw_output(raw_output)
+    return j03 or r03, j05 or r05, j06 or r06
+
+
+def _save_test_output(
+    task_dir: Path, output: str, skip_answer: bool, *, wrong_answer: bool = False
+) -> Path:
+    if wrong_answer:
+        filename = "wrong_answer_test_result.txt"
+    elif skip_answer:
+        filename = "no_answer_test_result.txt"
+    else:
+        filename = "test_result.txt"
     out_file = task_dir / filename
     out_file.write_text(output, encoding="utf-8")
     return out_file
@@ -102,10 +167,14 @@ def run_task_pytest(
     task_directory: str | Path,
     *,
     skip_answer: bool = False,
+    wrong_answer: bool = False,
     timeout_seconds: int = 600,
     stop_requested_callback: Callable[[], bool] | None = None,
 ) -> TestResult:
     """Execute stateful pytest suite for a task directory using Account B credentials."""
+    if skip_answer and wrong_answer:
+        raise ValueError("skip_answer and wrong_answer cannot both be True")
+
     task_dir = Path(task_directory)
     if not task_dir.is_dir():
         return TestResult(
@@ -115,10 +184,19 @@ def run_task_pytest(
             task_directory=str(task_dir),
         )
 
+    if wrong_answer and not (task_dir / "wrong_answer.cfn.yaml").exists():
+        return TestResult(
+            is_valid=False,
+            reason=f"wrong_answer.cfn.yaml does not exist in {task_dir}",
+            task_id=task_id,
+            task_directory=str(task_dir),
+        )
+
     junit_path: Path | None = None
-    if skip_answer:
+    if skip_answer or wrong_answer:
+        prefix = f"wrong_answer_{task_id}_" if wrong_answer else f"skip_answer_{task_id}_"
         tmp_xml = tempfile.NamedTemporaryFile(
-            prefix=f"skip_answer_{task_id}_", suffix=".xml", delete=False
+            prefix=prefix, suffix=".xml", delete=False
         )
         tmp_xml.close()
         junit_path = Path(tmp_xml.name)
@@ -150,8 +228,13 @@ def run_task_pytest(
     }
     if skip_answer:
         env["SKIP_ANSWER_TESTS"] = "True"
+        env.pop("ANSWER_TEMPLATE_FILE", None)
+    elif wrong_answer:
+        env.pop("SKIP_ANSWER_TESTS", None)
+        env["ANSWER_TEMPLATE_FILE"] = "wrong_answer.cfn.yaml"
     else:
         env.pop("SKIP_ANSWER_TESTS", None)
+        env.pop("ANSWER_TEMPLATE_FILE", None)
 
     try:
         proc = subprocess.Popen(
@@ -172,7 +255,7 @@ def run_task_pytest(
             if time.monotonic() > deadline:
                 _terminate_process_group(proc)
                 output, _ = proc.communicate()
-                _save_test_output(task_dir, output or "", skip_answer)
+                _save_test_output(task_dir, output or "", skip_answer, wrong_answer=wrong_answer)
                 return TestResult(
                     is_valid=False,
                     reason=f"Pytest timed out after {timeout_seconds}s",
@@ -184,7 +267,7 @@ def run_task_pytest(
 
         output, _ = proc.communicate()
         output = output or ""
-        _save_test_output(task_dir, output, skip_answer)
+        _save_test_output(task_dir, output, skip_answer, wrong_answer=wrong_answer)
 
         if any(code in output for code in EXPIRED_TOKEN_CODES):
             raise SessionExpiredError(
@@ -209,6 +292,27 @@ def run_task_pytest(
                     + ", ".join(missing)
                     + " when SKIP_ANSWER_TESTS=True"
                 )
+        elif wrong_answer:
+            test_03_passed, test_05_failed, test_06_passed = _detect_wrong_answer_outcome(
+                junit_path, output
+            )
+            passed = test_03_passed and test_05_failed and test_06_passed
+            if passed:
+                reason = (
+                    "Wrong-answer check passed "
+                    "(wrong_answer.cfn.yaml deployed, test_05_check.py failed, cleanup passed)"
+                )
+            else:
+                problems: list[str] = []
+                if not test_03_passed:
+                    problems.append("wrong_answer.cfn.yaml failed to deploy in test_03_answer.py")
+                if not test_05_failed:
+                    problems.append(
+                        "test_05_check.py falsely PASSED on wrong_answer.cfn.yaml (grader check is too weak)"
+                    )
+                if not test_06_passed:
+                    problems.append("test_06_cleanup.py did not pass")
+                reason = "wrong-answer validation failed: " + ", ".join(problems)
         else:
             passed = proc.returncode == 0
             reason = (
