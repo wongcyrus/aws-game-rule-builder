@@ -1,7 +1,7 @@
 import logging
 from types import SimpleNamespace
 
-from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent
+from strands.hooks import AfterToolCallEvent, BeforeModelCallEvent, BeforeToolCallEvent
 
 from agents.logging_middleware import LoggingToolHooks
 
@@ -74,8 +74,18 @@ def test_register_hooks_registers_both_events():
 
     hooks = LoggingToolHooks()
     hooks.register_hooks(FakeRegistry())  # type: ignore[arg-type]
-    assert registered[0][0] is BeforeToolCallEvent
-    assert registered[1][0] is AfterToolCallEvent
+    assert registered[0][0] is BeforeModelCallEvent
+    assert registered[1][0] is BeforeToolCallEvent
+    assert registered[2][0] is AfterToolCallEvent
+
+    # Hard model loop cancellation triggers if agent keeps retrying past max_tool_calls
+    cap_hooks = LoggingToolHooks(max_tool_calls=1, max_identical_calls=5)
+    cap_hooks.on_before_tool_call(SimpleNamespace(tool_use={"name": "write_file", "input": {"i": 1}}, cancel_tool=False))  # type: ignore[arg-type]
+    cap_hooks.on_before_tool_call(SimpleNamespace(tool_use={"name": "write_file", "input": {"i": 2}}, cancel_tool=False))  # type: ignore[arg-type]
+    cap_hooks.on_before_tool_call(SimpleNamespace(tool_use={"name": "write_file", "input": {"i": 3}}, cancel_tool=False))  # type: ignore[arg-type]
+    model_ev = SimpleNamespace(cancel=False)
+    cap_hooks.on_before_model_call(model_ev)  # type: ignore[arg-type]
+    assert isinstance(model_ev.cancel, str) and "ending turn" in model_ev.cancel
 
 
 def test_logging_tool_hooks_allows_revalidation_after_write():

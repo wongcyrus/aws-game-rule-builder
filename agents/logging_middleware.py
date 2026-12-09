@@ -5,7 +5,13 @@ import json
 import logging
 from typing import Any
 
-from strands.hooks import AfterToolCallEvent, BeforeToolCallEvent, HookProvider, HookRegistry
+from strands.hooks import (
+    AfterToolCallEvent,
+    BeforeModelCallEvent,
+    BeforeToolCallEvent,
+    HookProvider,
+    HookRegistry,
+)
 
 _MUTATING_TOOLS = frozenset({"write_file", "edit_file", "create_directory", "move_file"})
 _STATE_SENSITIVE_READ_TOOLS = frozenset(
@@ -56,6 +62,8 @@ class LoggingToolHooks(HookProvider):
         self.max_tool_calls = max_tool_calls
         self.max_identical_calls = max_identical_calls
         self._call_count = 0
+        self._consecutive_blocked = 0
+        self._budget_exhausted = False
         self._signature_counts: Counter[tuple[str, str]] = Counter()
         self._event_callback = event_callback
 
@@ -76,11 +84,22 @@ class LoggingToolHooks(HookProvider):
     def reset_turn_counters(self) -> None:
         """Reset per-turn tool invocation counters before an agent run."""
         self._call_count = 0
+        self._consecutive_blocked = 0
+        self._budget_exhausted = False
         self._signature_counts.clear()
 
     def register_hooks(self, registry: HookRegistry, **kwargs: Any) -> None:
+        registry.add_callback(BeforeModelCallEvent, self.on_before_model_call)
         registry.add_callback(BeforeToolCallEvent, self.on_before_tool_call)
         registry.add_callback(AfterToolCallEvent, self.on_after_tool_call)
+
+    def on_before_model_call(self, event: BeforeModelCallEvent) -> None:
+        """Hard-stop model loop if tool budget was exhausted or agent ignored repeated blocks."""
+        if self._budget_exhausted:
+            msg = f"Tool call limit ({self.max_tool_calls}) or loop guard reached; ending turn."
+            self.logger.warning("[MODEL GUARD] %s", msg)
+            event.cancel = msg
+            self._emit_event("model_cancelled", {"reason": msg})
 
     def on_before_tool_call(self, event: BeforeToolCallEvent) -> None:
         tool_name = str(event.tool_use.get("name", "<unknown>"))
@@ -90,6 +109,9 @@ class LoggingToolHooks(HookProvider):
 
         self._call_count += 1
         if self._call_count > self.max_tool_calls:
+            self._consecutive_blocked += 1
+            if self._consecutive_blocked >= 2:
+                self._budget_exhausted = True
             event.cancel_tool = (
                 f"Tool call limit ({self.max_tool_calls}) reached. "
                 "Stop calling tools and return your summary."
@@ -98,6 +120,9 @@ class LoggingToolHooks(HookProvider):
             return
 
         if _is_noop_edit_file(tool_name, tool_input):
+            self._consecutive_blocked += 1
+            if self._consecutive_blocked >= 3:
+                self._budget_exhausted = True
             event.cancel_tool = (
                 "No-op edit_file blocked (oldText == newText). "
                 "Use write_file with the complete updated file content instead."
@@ -108,12 +133,16 @@ class LoggingToolHooks(HookProvider):
         sig = (tool_name, json.dumps(tool_input, sort_keys=True, default=str))
         self._signature_counts[sig] += 1
         if self._signature_counts[sig] > self.max_identical_calls:
+            self._consecutive_blocked += 1
+            if self._consecutive_blocked >= 3:
+                self._budget_exhausted = True
             event.cancel_tool = (
                 "Repeated identical tool call blocked. Change your approach or finish."
             )
             self.logger.warning("[TOOL GUARD] %s blocked: repeated identical call", tool_name)
             return
 
+        self._consecutive_blocked = 0
         self.logger.info("[TOOL START] %s input=%s", tool_name, _truncate(tool_input))
         self._emit_event(
             "tool_start",

@@ -115,7 +115,8 @@ def create_generator_agent(
 ) -> Agent:
     """Create the stateful Python AWS CloudFormation task generator Strands Agent."""
     resolved_model = model or STRANDS_CONFIG.create_model_for_role("generator")
-    tool_hooks = hooks or LoggingToolHooks(max_tool_calls=25, max_identical_calls=2)
+    # Generator writes 12 files + validate_cfn_local + optional AWS Knowledge MCP searches
+    tool_hooks = hooks or LoggingToolHooks(max_tool_calls=45, max_identical_calls=2)
     offloader = ContextOffloader(
         storage=InMemoryStorage(),
         max_result_tokens=2500,
