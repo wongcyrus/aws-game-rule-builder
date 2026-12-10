@@ -1055,6 +1055,35 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 if result.should_keep:
                                     idea_memory.record_success(concept, task_dir=task_dir)
                                     saved_entry = idea_memory.generated_ideas.get(concept.concept)
+                                    try:
+                                        from agents.task_metadata import (
+                                            _atomic_write_json,
+                                            _load_trace_setup_estimates,
+                                            _parse_artifact_verification,
+                                            build_task_metadata,
+                                        )
+
+                                        reports_dir = PATHS.reports_root / "reports"
+                                        trace_est = _load_trace_setup_estimates(reports_dir).get(
+                                            variation.task_id
+                                        )
+                                        art_ver = _parse_artifact_verification(
+                                            reports_dir, variation.task_id
+                                        )
+                                        meta = build_task_metadata(
+                                            task_dir,
+                                            memory_entry=saved_entry,
+                                            memory_var=variation.model_dump(),
+                                            trace_setup_seconds=trace_est,
+                                            artifact_verification=art_ver,
+                                        )
+                                        _atomic_write_json(task_dir / "metadata.json", meta)
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "Failed to write metadata.json for %s: %s",
+                                            variation.task_id,
+                                            exc,
+                                        )
                                     if saved_entry is not None:
                                         embedding_store.get_or_compute(
                                             concept.concept,
