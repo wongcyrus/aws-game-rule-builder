@@ -70,8 +70,18 @@ def get_generator_instructions() -> str:
         "13. `test_06_cleanup.py` — Deletes answer and setup CloudFormation stacks\n\n"
         "=== THREE TASK ARCHETYPES ===\n"
         "- **`create`**: Empty `setup.cfn.yaml`; `answer.cfn.yaml` creates target resources; student creates resources from scratch.\n"
-        "- **`modify`**: Non-empty `setup.cfn.yaml` pre-creates misconfigured resources (e.g., wrong SQS timeout, retention, tag); `session.json` sets `\"answer_mode\": \"update_setup\"`; `test_02_ready.py` confirms resource exists; `answer.cfn.yaml` updates the setting.\n"
-        "- **`debug`**: Non-empty `setup.cfn.yaml` pre-creates a broken integration (e.g., Lambda pointing to a wrong table/queue name); `session.json` sets `\"answer_mode\": \"update_setup\"`; `test_02_ready.py` waits until table/function are active; `test_04_challenge.py` invokes/triggers the workload; `test_05_check.py` verifies side effects (DynamoDB item, SQS message, logs).\n\n"
+        "- **`modify`**: Non-empty `setup.cfn.yaml` pre-creates misconfigured resources (e.g., wrong SQS timeout, retention, tag); `session.json` sets `\"answer_mode\": \"update_setup\"` and `\"task_type\": \"modify\"`; `test_02_ready.py` confirms resource exists; `answer.cfn.yaml` updates the setting.\n"
+        "- **`debug`**: Non-empty `setup.cfn.yaml` pre-creates a broken integration (e.g., Lambda pointing to a wrong table/queue name); `session.json` sets `\"answer_mode\": \"update_setup\"` and `\"task_type\": \"debug\"`; `test_02_ready.py` waits until table/function are active; `test_04_challenge.py` invokes/triggers the workload; `test_05_check.py` verifies side effects (DynamoDB item, SQS message, logs).\n"
+        "- For `modify`/`debug`, `test_03_answer.py` still calls `deploy_answer(json_input)` (which automatically calls `cfn.update_stack(stack_name)` when `answer_mode == \"update_setup\"`). Example `session.json`:\n"
+        "  ```json\n"
+        "  {\n"
+        '    "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",\n'
+        '    "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",\n'
+        '    "answer_mode": "update_setup",\n'
+        '    "task_type": "debug",\n'
+        '    "challenge_probe_id": "probe-{{random_number(10000,99999)}}"\n'
+        "  }\n"
+        "  ```\n\n"
         "=== session.json FORMAT ===\n"
         "```json\n"
         "{\n"

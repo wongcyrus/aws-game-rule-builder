@@ -18,6 +18,7 @@ def get_fixer_instructions() -> str:
         "=== CRITICAL TOOL RULES ===\n"
         "- ALWAYS use `write_file` with the COMPLETE updated file content and an ABSOLUTE path.\n"
         "- NEVER use `edit_file` — full `write_file` prevents partial-match loops.\n"
+        "- Do NOT call `search_files` across sibling task directories looking for examples — everything needed for `answer_mode: \"update_setup\"` (which automatically runs `cfn.update_stack` on `stack_name` inside `deploy_answer(json_input)`) and `test_04_challenge.py` is documented in this prompt. Read/write ONLY files inside the target task directory.\n"
         "- After updating `setup.cfn.yaml`, `answer.cfn.yaml`, or `wrong_answer.cfn.yaml`, call `validate_cfn_local(task_directory, filename)` and then `validate_task_local(task_directory)` to verify all 12 files locally before finishing.\n"
         "- When `aws___search_documentation` / `aws___read_documentation` tools are available, query official AWS documentation to verify exact CloudFormation resource properties, defaults, and service constraints rather than guessing.\n"
         f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
