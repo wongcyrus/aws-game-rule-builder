@@ -1,4 +1,5 @@
 """Task idea generation logic using AWS Strands with semantic deduplication & coverage balancing."""
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,38 @@ from agents.task_dedup import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _compute_archetype_coverage(
+    generated_ideas: dict[str, dict[str, Any]],
+    extra_task_roots: tuple[Path, ...] = (),
+) -> dict[str, int]:
+    """Count existing task variations across 'create', 'modify', and 'debug' archetypes."""
+    counts = {"create": 0, "modify": 0, "debug": 0}
+    for entry in generated_ideas.values():
+        if not isinstance(entry, dict):
+            continue
+        variations = entry.get("variations") or []
+        if variations and isinstance(variations[0], dict):
+            ttype = str(variations[0].get("task_type") or "create").strip().lower()
+            if ttype in counts:
+                counts[ttype] += 1
+            else:
+                counts["create"] += 1
+    for root in extra_task_roots:
+        if not root.is_dir():
+            continue
+        for sess_path in root.glob("*/*/session.json"):
+            try:
+                data = json.loads(sess_path.read_text(encoding="utf-8"))
+                ttype = str(data.get("task_type") or "create").strip().lower()
+                if ttype in counts:
+                    counts[ttype] += 1
+                else:
+                    counts["create"] += 1
+            except Exception:
+                counts["create"] += 1
+    return counts
 
 
 def _format_avoid_summary(key: str, entry: dict[str, Any]) -> str:
@@ -113,11 +146,22 @@ async def generate_task_idea(
 
     coverage = compute_service_coverage(idea_memory.generated_ideas, extra_task_roots)
     underrepresented = pick_underrepresented_services(coverage, limit=6)
+    archetype_counts = _compute_archetype_coverage(idea_memory.generated_ideas, extra_task_roots)
+    min_arch_count = min(archetype_counts.values())
+    max_arch_count = max(archetype_counts.values())
+    eligible_types = sorted(k for k, v in archetype_counts.items() if v <= min_arch_count)
+    target_archetype = eligible_types[0]
     combined_used_ids = set(used_task_ids or set()) | idea_memory.all_used_task_ids()
 
     base_prompt = (
-        "Suggest ONE new and unique AWS CloudFormation task concept for an AWS Academy Learner Lab game. "
+        "Suggest ONE new and unique AWS hands-on lab task concept for an AWS Academy Learner Lab game. "
         "Choose a concept that is NOT already covered."
+    )
+    base_prompt += (
+        f"\n\nYou MUST set variations[0].task_type to '{target_archetype}' "
+        f"(eligible underrepresented archetypes: {', '.join(eligible_types)}; "
+        f"current archetype distribution: create={archetype_counts['create']}, "
+        f"modify={archetype_counts['modify']}, debug={archetype_counts['debug']})."
     )
     if underrepresented:
         base_prompt += (
@@ -159,6 +203,30 @@ async def generate_task_idea(
             )
         if candidate is None:
             raise ValueError("Idea agent failed to produce a valid AwsTaskConcept with variations.")
+
+        primary_type = str(getattr(candidate.variations[0], "task_type", "create") or "create").strip().lower()
+        if (
+            attempt < max_attempts
+            and (max_arch_count - min_arch_count) >= 2
+            and primary_type not in eligible_types
+        ):
+            last_reason = (
+                f"primary variation task_type='{primary_type}' is overrepresented "
+                f"(create={archetype_counts['create']}, modify={archetype_counts['modify']}, "
+                f"debug={archetype_counts['debug']})"
+            )
+            logger.warning(
+                "Idea attempt %d/%d rejected (%s): %s",
+                attempt,
+                max_attempts,
+                candidate.concept,
+                last_reason,
+            )
+            rejection_feedback += (
+                f"\n- REJECTED candidate '{candidate.concept}': {last_reason}. "
+                f"You MUST set variations[0].task_type to one of: {', '.join(eligible_types)}."
+            )
+            continue
 
         novelty = evaluate_concept_novelty(
             candidate,

@@ -458,15 +458,25 @@ def run_single_task_workflow(
     reports_base = Path(PATHS.reports_root)
     lessons_section = lessons_memory.format_for_prompt() if lessons_memory is not None else ""
 
+    task_type = str(getattr(state, "task_type", "create") or "create").strip().lower()
+    archetype_guidance = (
+        "- Task Archetype `create`: use empty `setup.cfn.yaml` (`Resources: {}`), and create the solution resources in `answer.cfn.yaml`.\n"
+        if task_type == "create"
+        else f"- Task Archetype `{task_type}`: pre-create the initial misconfigured/broken resource(s) in `setup.cfn.yaml`, verify readiness in `test_02_ready.py`, set `\"answer_mode\": \"update_setup\"` and `\"task_type\": \"{task_type}\"` in `session.json`, provide the fixed/mis-fixed updates to the same `setup.cfn.yaml` resources in `answer.cfn.yaml`/`wrong_answer.cfn.yaml`"
+        + (", and include `test_04_challenge.py` sending a real test event/message verified in DynamoDB/logs/queue by `test_05_check.py`.\n" if task_type == "debug" else ".\n")
+    )
+
     gen_prompt = (
-        f"Create AWS CloudFormation stateful Python task '{state.task_id}' in directory '{task_dir}'.\n"
+        f"Create AWS stateful Python task '{state.task_id}' in directory '{task_dir}'.\n"
         f"Topic: {state.target_topic}\n"
+        f"Task archetype (`task_type`): {task_type}\n"
         f"Difficulty: {state.difficulty}\n"
         f"Objective: {state.objective}\n"
         f"Concept description: {state.concept_description}\n"
-        "Requirements: task must be portable across any AWS account and region (never hardcode account IDs, "
+        + archetype_guidance
+        + "Requirements: task must be portable across any AWS account and region (never hardcode account IDs, "
         "regions, AZs, literal resource IDs, or IAM role ARNs), and instruction.md must be strictly student-facing "
-        "(no test harness or CFN template filenames).\n"
+        "and tool-agnostic (no CloudFormation requirement or test harness filenames).\n"
     )
     if lessons_section:
         gen_prompt += f"\n{lessons_section}\n"
@@ -1015,6 +1025,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 max_retries=cfg.max_retries,
                                 iteration_number=iteration,
                                 workflow_started_at=started_at,
+                                task_type=getattr(variation, "task_type", "create"),
                             )
 
                             try:

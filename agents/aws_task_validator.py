@@ -43,7 +43,16 @@ _HARDCODED_AWS_ID_RE = re.compile(
 _HARDCODED_IAM_ROLE_ARN_RE = re.compile(r"arn:aws[a-z-]*:iam::[^\"'\s]*:role/", re.IGNORECASE)
 _AWS_REGION_INPUT_RE = re.compile(r"""json_input\[['"]aws_region['"]\]""")
 _BUILTIN_SESSION_KEYS = frozenset(
-    {"stack_name", "answer_stack_name", "account_id", "aws_region", "lab_role_arn", "task_dir"}
+    {
+        "stack_name",
+        "answer_stack_name",
+        "answer_mode",
+        "task_type",
+        "account_id",
+        "aws_region",
+        "lab_role_arn",
+        "task_dir",
+    }
 )
 
 
@@ -200,7 +209,7 @@ def _validate_instruction_md(instruction_path: Path, session_data: dict[str, Any
     )
 
     for key in session_data:
-        if key in _BUILTIN_SESSION_KEYS:
+        if key in _BUILTIN_SESSION_KEYS or key.startswith("challenge_"):
             continue
         if not re.search(rf"\{{\{{\s*{re.escape(key)}\s*\}}\}}", raw_text):
             errors.append(
@@ -551,14 +560,23 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
         )
 
     errors.extend(_validate_test_05_check(task_dir / "test_05_check.py", session_keys))
+    challenge_path = task_dir / "test_04_challenge.py"
+    if challenge_path.exists():
+        ch_source = challenge_path.read_text(encoding="utf-8")
+        if "boto3" in ch_source and not _AWS_REGION_INPUT_RE.search(ch_source):
+            errors.append(
+                "test_04_challenge.py must pass region_name=json_input['aws_region'] to boto3 clients for multi-region portability"
+            )
 
+    answer_mode = str(session_data.get("answer_mode") or "").strip().lower()
+    is_update_setup = answer_mode == "update_setup"
     context = _dummy_session_context(session_data)
     errors.extend(
         _validate_cfn_file(
             task_dir / "setup.cfn.yaml",
             context,
             VALIDATION_CONFIG.restricted_cfn_resource_types,
-            allow_empty=True,
+            allow_empty=not is_update_setup,
         )
     )
     errors.extend(
@@ -569,6 +587,21 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
             allow_empty=False,
         )
     )
+    if is_update_setup:
+        setup_norm = "\n".join(
+            line.strip()
+            for line in (task_dir / "setup.cfn.yaml").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        ans_norm = "\n".join(
+            line.strip()
+            for line in (task_dir / "answer.cfn.yaml").read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        )
+        if setup_norm == ans_norm:
+            errors.append(
+                "answer.cfn.yaml must differ from setup.cfn.yaml when answer_mode == 'update_setup'"
+            )
 
     wrong_answer_path = task_dir / "wrong_answer.cfn.yaml"
     if wrong_answer_path.exists():

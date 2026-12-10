@@ -59,7 +59,7 @@ def _parse_skip_answer_junit(junit_path: Path) -> tuple[bool, bool]:
         has_skipped = testcase.find("skipped") is not None
         if "test_03_answer" in context and has_skipped:
             test_03_skipped = True
-        if "test_05_check" in context and has_failure_or_error:
+        if ("test_04_challenge" in context or "test_05_check" in context) and has_failure_or_error:
             test_05_failed = True
 
     return test_03_skipped, test_05_failed
@@ -72,8 +72,8 @@ def _parse_skip_answer_raw_output(raw_output: str) -> tuple[bool, bool]:
         or re.search(r"SKIPPED\s*\([^)]*answer[^)]*\)", raw_output, re.IGNORECASE)
     )
     test_05_failed = bool(
-        re.search(r"FAILED\s+[^\n]*test_05_check\.py::", raw_output)
-        or re.search(r"test_05_check\.py::[^\n]*\sFAILED\b", raw_output)
+        re.search(r"FAILED\s+[^\n]*test_0(?:4_challenge|5_check)\.py::", raw_output)
+        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*\sFAILED\b", raw_output)
     )
     return test_03_skipped, test_05_failed
 
@@ -116,7 +116,7 @@ def _parse_wrong_answer_junit(junit_path: Path) -> tuple[bool, bool, bool]:
         passed_case = not has_failure_or_error and not has_skipped
         if "test_03_answer" in context and passed_case:
             test_03_passed = True
-        if "test_05_check" in context and has_failure_or_error:
+        if ("test_04_challenge" in context or "test_05_check" in context) and has_failure_or_error:
             test_05_failed = True
         if "test_06_cleanup" in context and passed_case:
             test_06_passed = True
@@ -128,8 +128,8 @@ def _parse_wrong_answer_raw_output(raw_output: str) -> tuple[bool, bool, bool]:
     """Fallback parser for wrong-answer pytest stdout/stderr."""
     test_03_passed = bool(re.search(r"test_03_answer\.py::[^\n]*\sPASSED\b", raw_output))
     test_05_failed = bool(
-        re.search(r"FAILED\s+[^\n]*test_05_check\.py::", raw_output)
-        or re.search(r"test_05_check\.py::[^\n]*\sFAILED\b", raw_output)
+        re.search(r"FAILED\s+[^\n]*test_0(?:4_challenge|5_check)\.py::", raw_output)
+        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*\sFAILED\b", raw_output)
     )
     test_06_passed = bool(re.search(r"test_06_cleanup\.py::[^\n]*\sPASSED\b", raw_output))
     return test_03_passed, test_05_failed, test_06_passed

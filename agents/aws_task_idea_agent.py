@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 from strands import Agent, tool
@@ -24,6 +24,10 @@ class TaskVariation(BaseModel):
     objective: str = Field(description="What students will learn")
     key_skills: list[str] = Field(description="List of skills students will acquire")
     estimated_time: int = Field(description="Estimated completion time in minutes")
+    task_type: Literal["create", "modify", "debug"] = Field(
+        default="create",
+        description="Task archetype: 'create' (build from scratch), 'modify' (update broken setup configuration), or 'debug' (fix broken setup resource verified by live challenge workload).",
+    )
 
 
 class AwsTaskConcept(BaseModel):
@@ -46,7 +50,11 @@ IDEA_AGENT_INSTRUCTIONS = (
     "2. Generate exactly 3 variations: BEGINNER, INTERMEDIATE, ADVANCED.\n"
     "3. Use 3-digit task IDs (001-999) in format: XXX_concept_level (e.g., 010_sqs_dlq_basic).\n"
     "4. Each variation must build progressively in complexity, let students solve it via any tool (AWS Console, CLI, SDK, or IaC), and be verifiable directly via boto3.\n"
-    "5. Keep BEGINNER tasks fast-provisioning (<90s internal reference setup/cleanup); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
+    "5. Design variations using one of the 3 stateful archetypes (`task_type`):\n"
+    "   - `create`: student creates new resources from scratch (`setup.cfn.yaml` empty).\n"
+    "   - `modify`: `setup.cfn.yaml` pre-creates misconfigured resources (wrong timeout, encryption, retention, tag, etc.) and student updates them.\n"
+    "   - `debug`: `setup.cfn.yaml` pre-creates a broken integration (e.g., bad Lambda env var, missing permission, broken SQS/DynamoDB target) verified by a live `test_04_challenge.py` trigger before `test_05_check.py` checks DB/queue/logs.\n"
+    "6. Keep BEGINNER tasks fast-provisioning (<90s internal reference setup/cleanup); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
 )
 
 

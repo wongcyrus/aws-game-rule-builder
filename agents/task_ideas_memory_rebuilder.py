@@ -132,6 +132,14 @@ def rebuild_memory_from_disk(
             if svcs and not existing_entry.get("aws_services"):
                 existing_entry["aws_services"] = svcs
             continue
+        task_type = "create"
+        session_file = entry / "session.json"
+        if session_file.exists():
+            try:
+                sess_data = json.loads(session_file.read_text(encoding="utf-8"))
+                task_type = str(sess_data.get("task_type") or "create").strip().lower() or "create"
+            except Exception:
+                task_type = "create"
         text = instruction_file.read_text(encoding="utf-8")
         new_entry: dict[str, Any] = {
             "concept": entry.name,
@@ -145,6 +153,7 @@ def rebuild_memory_from_disk(
                     "objective": "",
                     "key_skills": [],
                     "estimated_time": 10,
+                    "task_type": task_type,
                 }
             ],
         }

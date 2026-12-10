@@ -154,10 +154,10 @@ def test_validate_cfn_local_supports_wrong_answer_and_validate_task_local(tmp_pa
 
 def test_task_lessons_memory_distill_dedup_prune_and_prompt(tmp_path: Path):
     lessons_file = tmp_path / "task_lessons.json"
-    mem = TaskLessonsMemory(lessons_file, max_lessons=8)
-    # 7 pinned baseline lessons are created atomically
+    mem = TaskLessonsMemory(lessons_file, max_lessons=9)
+    # 8 pinned baseline lessons are created atomically
     assert lessons_file.exists()
-    assert len(mem.lessons) == 7
+    assert len(mem.lessons) == 8
 
     extracted = distill_lessons_from_failure(
         "wrong_answer",
@@ -178,9 +178,9 @@ def test_task_lessons_memory_distill_dedup_prune_and_prompt(tmp_path: Path):
     mem.record_lesson("extra1", "Lesson A")
     mem.record_lesson("extra2", "Lesson B")
     # Pruned to max_lessons while retaining pinned lessons
-    assert len(mem.lessons) == 8
+    assert len(mem.lessons) == 9
 
-    reloaded = TaskLessonsMemory(lessons_file, max_lessons=8)
+    reloaded = TaskLessonsMemory(lessons_file, max_lessons=9)
     prompt = reloaded.format_for_prompt()
     assert "LEARNED PITFALLS" in prompt
     assert "validate_task_local" in prompt
@@ -474,3 +474,45 @@ def test_transient_bedrock_error_detection_and_retry(tmp_path: Path, monkeypatch
     # Reset hooks called at start AND before retry, clearing partial message history
     assert hooks.reset_turn_counters.call_count == 2
     assert len(flaky_gen.messages) == 1
+
+
+@pytest.mark.asyncio
+async def test_generate_task_idea_balances_overrepresented_archetype(tmp_path: Path):
+    from agents.aws_task_idea_agent import AwsTaskConcept, TaskIdeasMemory, TaskVariation
+    from workflow.idea_generator import _compute_archetype_coverage, generate_task_idea
+
+    memory = TaskIdeasMemory(memory_file=tmp_path / "mem.json")
+    memory.generated_ideas["TaskA"] = {"concept": "TaskA", "variations": [{"task_id": "101_a", "task_type": "create"}]}
+    memory.generated_ideas["TaskB"] = {"concept": "TaskB", "variations": [{"task_id": "102_b", "task_type": "create"}]}
+
+    counts = _compute_archetype_coverage(memory.generated_ideas)
+    assert counts == {"create": 2, "modify": 0, "debug": 0}
+
+    prompts: list[str] = []
+
+    class BalancingAgent:
+        def structured_output(self, _cls, prompt):
+            prompts.append(prompt)
+            ttype = "create" if len(prompts) == 1 else "modify"
+            title = "New SQS Queue" if len(prompts) == 1 else "Fix SQS Visibility Timeout"
+            return AwsTaskConcept(
+                concept=title,
+                tags=["sqs"],
+                description=title,
+                variations=[
+                    TaskVariation(
+                        task_id="103_sqs",
+                        difficulty="BEGINNER",
+                        title=title,
+                        objective=title,
+                        key_skills=["sqs"],
+                        estimated_time=10,
+                        task_type=ttype,
+                    )
+                ],
+            )
+
+    res = await generate_task_idea(BalancingAgent(), memory, max_attempts=3)
+    assert len(prompts) == 2
+    assert "REJECTED candidate 'New SQS Queue'" in prompts[1]
+    assert res.variations[0].task_type == "modify"

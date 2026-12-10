@@ -528,3 +528,68 @@ def test_validate_task_directory_rejects_answer_stack_name_in_check_test(tmp_pat
     res = validate_task_directory(task_dir.name, task_dir)
     assert res.is_valid is False
     assert "answer_stack_name" in res.reason
+
+
+def test_validate_modify_and_debug_archetypes_with_challenge_phase(tmp_path: Path):
+    task_dir = tmp_path / "003_lambda_dynamodb_debug"
+    _create_valid_task(task_dir)
+    (task_dir / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
+                "answer_mode": "update_setup",
+                "task_type": "debug",
+                "queue_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+                "challenge_probe_id": "probe-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    # 1. answer_mode == 'update_setup' with empty setup.cfn.yaml must fail
+    bad_empty = validate_task_directory(task_dir.name, task_dir)
+    assert bad_empty.is_valid is False
+
+    # 2. setup.cfn.yaml non-empty and different from answer.cfn.yaml + test_04_challenge.py
+    (task_dir / "setup.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  MyQueue:\n"
+        "    Type: AWS::SQS::Queue\n"
+        "    Properties:\n"
+        "      QueueName: '{{queue_name}}'\n"
+        "      VisibilityTimeout: 10\n",
+        encoding="utf-8",
+    )
+    (task_dir / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  MyQueue:\n"
+        "    Type: AWS::SQS::Queue\n"
+        "    Properties:\n"
+        "      QueueName: '{{queue_name}}'\n"
+        "      VisibilityTimeout: 60\n",
+        encoding="utf-8",
+    )
+    # Missing aws_region in test_04_challenge.py must fail
+    (task_dir / "test_04_challenge.py").write_text(
+        "import boto3\n"
+        "def test_challenge(json_input):\n"
+        "    sqs = boto3.client('sqs')\n"
+        "    assert json_input['challenge_probe_id']\n",
+        encoding="utf-8",
+    )
+    bad_ch = validate_task_directory(task_dir.name, task_dir)
+    assert bad_ch.is_valid is False
+    assert "test_04_challenge.py" in bad_ch.reason
+
+    # Passing challenge_probe_id without putting it in instruction.md succeeds once aws_region is passed
+    (task_dir / "test_04_challenge.py").write_text(
+        "import boto3\n"
+        "def test_challenge(json_input):\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    assert json_input['challenge_probe_id'] and sqs\n",
+        encoding="utf-8",
+    )
+    ok_res = validate_task_directory(task_dir.name, task_dir)
+    assert ok_res.is_valid is True, ok_res.reason

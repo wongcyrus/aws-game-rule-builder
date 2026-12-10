@@ -139,6 +139,18 @@ def test_detect_wrong_answer_outcome_passes_only_when_answer_deploys_check_fails
     )
     assert pytest_runner._detect_wrong_answer_outcome(xml_weak, "") == (True, False, True)
 
+    # Case 3: Debug challenge fails at test_04_challenge.py before test_05_check.py
+    xml_ch_fail = tmp_path / "challenge_fail.xml"
+    xml_ch_fail.write_text(
+        "<testsuite>"
+        "<testcase file='test_03_answer.py' name='test_answer'/>"
+        "<testcase file='test_04_challenge.py' name='test_challenge'><failure message='lambda failed'/></testcase>"
+        "<testcase file='test_06_cleanup.py' name='test_cleanup'/>"
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    assert pytest_runner._detect_wrong_answer_outcome(xml_ch_fail, "") == (True, True, True)
+
 
 def test_workflow_runner_runs_wrong_answer_phase_and_routes_weak_grader_to_fixer(
     tmp_path: Path, monkeypatch

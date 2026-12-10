@@ -87,3 +87,4 @@ class InitialWorkflowState:
     max_retries: int = 3
     iteration_number: int = 1
     workflow_started_at: str = ""
+    task_type: str = "create"

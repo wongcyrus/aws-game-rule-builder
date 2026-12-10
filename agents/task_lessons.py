@@ -48,6 +48,12 @@ _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
         "NEVER tell students to write/deploy a CloudFormation template/stack or declare LabRoleArn — "
         "refer to LabRole / LabInstanceProfile directly.",
     ),
+    (
+        "archetypes",
+        "Use `modify`/`debug` archetypes when pre-creating broken AWS resources: put initial resources in "
+        "setup.cfn.yaml, poll readiness in test_02_ready.py, set \"answer_mode\": \"update_setup\" in session.json, "
+        "and use optional test_04_challenge.py (live trigger) before test_05_check.py.",
+    ),
 )
 
 

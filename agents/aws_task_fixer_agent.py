@@ -37,9 +37,10 @@ def get_fixer_instructions() -> str:
         "- **session.json errors**: Must be valid JSON with `stack_name`, `answer_stack_name`, and randomized values (no hardcoded account/region/IDs; S3 bucket keys must use `{{random_name()}}` / `{{random_number(...)}}`).\n"
         "- **concept.md leak**: Remove any `{{variable}}` placeholder and any hardcoded account/resource ID from `concept.md`.\n"
         "- **test_01/02/03/06 errors**: Use the exact 1-call wrappers from `helper.aws_cfn_helper` (`deploy_setup`, `wait_setup_ready`, `deploy_answer`, `delete_task_stacks`).\n"
-        "- **test_05_check.py / skip-answer failures**:\n"
-        "  - NEVER put solution resources in `setup.cfn.yaml`! `setup.cfn.yaml` is ONLY for prerequisites (`Resources: {}` if none).\n"
-        "  - ALWAYS pass `region_name=json_input['aws_region']` to every `boto3.client(...)` / `boto3.resource(...)`, reference `session.json` variables via `json_input[...]`, and assert key configuration properties required by `instruction.md`.\n"
+        "- **test_05_check.py / skip-answer / archetype failures**:\n"
+        "  - For `create` tasks (`answer_mode` unset): NEVER put solution resources in `setup.cfn.yaml`; `setup.cfn.yaml` is ONLY for prerequisites (`Resources: {}` if none).\n"
+        "  - For `modify` / `debug` tasks (`\"answer_mode\": \"update_setup\"` in `session.json`): `setup.cfn.yaml` MUST define the pre-existing broken/misconfigured resource(s) and `answer.cfn.yaml`/`wrong_answer.cfn.yaml` MUST update those same logical/physical resources cleanly via `update_stack` (never leave `setup.cfn.yaml` identical to `answer.cfn.yaml`). If `test_04_challenge.py` is present, ALWAYS pass `region_name=json_input['aws_region']`.\n"
+        "  - ALWAYS pass `region_name=json_input['aws_region']` to every `boto3.client(...)` / `boto3.resource(...)`, reference `session.json` variables via `json_input[...]`, and assert key configuration properties required by `instruction.md` (with `ConsistentRead=True` for immediate DynamoDB read-after-write).\n"
         "  - When `test_05_check.py` fails, ALWAYS read `answer.cfn.yaml`, `session.json`, and `test_05_check.py` together and align the physical resource name (`QueueName`, `TableName`, `BucketName`, `StateMachineName`, `FunctionName`, etc.) between `answer.cfn.yaml`, `session.json`, and `test_05_check.py`.\n"
         "  - `test_03_answer.py` MUST call `deploy_answer(json_input)`, and `test_05_check.py` MUST verify live AWS service resources via `boto3` (not CloudFormation stack status) so it fails when `answer.cfn.yaml` is not deployed.\n"
     )
