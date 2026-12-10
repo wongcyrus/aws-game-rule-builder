@@ -53,11 +53,11 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 ## 4-Layer Memory, Deduplication & Self-Improving Learning Loop (`agents/task_dedup.py`, `agents/task_lessons.py`)
 
 1. **Enriched Memory Fingerprints (`task_ideas_memory.json`)**: Records canonical `aws_services`, parsed `cfn_resource_types` from CFN templates, separates `permanent` AWS Academy restrictions from transient build/lint failures, and persists atomically (`NamedTemporaryFile` + `fsync` + `os.replace`) alongside `task_embeddings.json` so crashes or mid-run stops never corrupt memory.
-2. **Curriculum Coverage Balancing & Unique IDs**: Counts covered services across `task_ideas_memory.json` plus sibling task roots (`AWS_RULE_EXTRA_MEMORY_ROOTS`, e.g., `aws-game-rule-sample/tests`) to steer `AwsTaskIdeaAgent` toward underrepresented services (without redundant filesystem tool calls) and auto-assign non-colliding 3-digit `task_id` prefixes.
+2. **Curriculum, Archetype Balancing & Unique IDs**: Counts covered services across `task_ideas_memory.json` plus sibling task roots (`AWS_RULE_EXTRA_MEMORY_ROOTS`, e.g., `aws-game-rule-sample/tests`) to steer `AwsTaskIdeaAgent` toward underrepresented services (without redundant filesystem tool calls), tracks `task_type` (`create` | `modify` | `debug`) in `task_ideas_memory_rebuilder.py`, enforces hard archetype balancing via `_compute_archetype_coverage()` in `workflow/idea_generator.py` (`max - min < 2` retry gate), and auto-assigns non-colliding 3-digit `task_id` prefixes.
 3. **Reject-and-Retry Novelty Gate**: Checks normalized concept titles, token Jaccard overlap (`>= 0.65`), and Bedrock `amazon.titan-embed-text-v2:0` cosine similarity (`>= 0.70`, cached atomically by SHA-256 in gitignored `task_embeddings.json`), re-prompting up to 4 times with rejection reasons on duplicates/paraphrases.
 4. **Cross-Run Pitfall Memory (`task_lessons.json`), Attempt Ledger, Early Abort & Reset State (`workflow/runner.py`, `workflow/telemetry.py`)**:
    - **Per-Call State & Telemetry Isolation**: Clears `agent.messages` and resets `EventLoopMetrics` before every task/phase invocation on reused Strands `Agent` instances, and prefers `metrics.latest_agent_invocation` in `extract_detailed_usage()` to prevent quadratic context growth and cumulative token double-counting.
-   - **Cross-Run Pitfall Distillation**: Atomically persists concise generalized rules (`task_lessons.json`, seeded with 8 pinned Learner Lab/Lambda/API Gateway/tool-agnostic/archetypes baseline rules) extracted deterministically (`$0`) from validation/CFN/pytest failures and injects them into Generator and Fixer prompts.
+   - **Cross-Run Pitfall Distillation & Prompt Hardening**: Atomically persists concise generalized rules (`task_lessons.json`, seeded with 8 pinned Learner Lab/Lambda/API Gateway/tool-agnostic/archetypes baseline rules) extracted deterministically (`$0`) from validation/CFN/pytest failures into Generator and Fixer prompts, injects an inline `update_setup` prompt snippet into Generator (`aws_task_generator_agent.py`), and blocks Fixer sibling-task `search_files` exploration (`aws_task_fixer_agent.py`)—cutting post-fix live cost from `$46.99` (`4/6`) to **`$4.75` total (`6/6` passed, `$0.79/task` avg)**.
    - **Attempt Ledger & Early Abort**: Passes prior failed `(attempt, stage, summary)` ledger entries to the Fixer and aborts retries early (`phase="early_abort"`) when consecutive Fixer attempts produce the exact same normalized failure signature.
    - **Fairness Review Content-Hash Cache**: Caches passing `TaskFairnessReview` results by SHA-256 of `(session.json, instruction.md, setup.cfn.yaml, answer.cfn.yaml, test_05_check.py)` across retries when untouched.
 5. **Token-Expiry, Budget Cap (`$50`) & Graceful Stop Protection (`workflow/preflight.py`, `workflow/runner.py`)**: Automatically detects 4-hour AWS Academy `SessionExpiredError` (including explicit deny `policy/voc-cancel-cred`, `ExpiredToken`, `InvalidClientTokenId`), enforces a hard default **`$50.00` USD budget cap** (`--max-cost-usd` / `MAX_COST_USD` using live Price List + static fallback rates before iterations, uncached reviews, and Fixer retries), and supports clean stops via `touch .workflow-stop` or 1st `Ctrl+C`, deleting newly created `aws-game-*` stacks and partial local folders without recording false failures.
@@ -87,7 +87,7 @@ source .venv/bin/activate
 cp .env.example .env
 cp awsTestConfig.example.json awsTestConfig.json
 
-# Offline unit tests in builder repo (110 offline tests)
+# Offline unit tests in builder repo (111 offline tests)
 .venv/bin/pytest -v
 
 # Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)
@@ -98,7 +98,7 @@ cp awsTestConfig.example.json awsTestConfig.json
 ## Running the Workflow with Live Strands OTLP Tracing & Cost Reporting
 
 ```bash
-# Optional: start local Jaeger v2 OTLP collector & Web UI (http://localhost:16686)
+# Optional: start local Jaeger v2 (v2.23.0) OTLP collector, Web UI (http://localhost:16686), and /api/v3/services API
 docker run -d --rm --name strands-jaeger \
   -p 16686:16686 -p 4317:4317 -p 4318:4318 \
   jaegertracing/jaeger:latest
