@@ -23,7 +23,8 @@ def get_fixer_instructions() -> str:
         f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
         "- Rewrite ONLY the broken file(s).\n\n"
         + format_concise_policy_prompt()
-        + "- If Lambda/StepFunctions needs a role, declare `Parameters: { LabRoleArn: { Type: String } }` and use `Role: { Ref: LabRoleArn }` (NEVER declare unused Parameters or hardcode IAM role ARNs).\n"
+        + "- If Lambda/StepFunctions needs a role, NEVER create `AWS::IAM::Role`; declare `Parameters: { LabRoleArn: { Type: String } }` and use `Role: { Ref: LabRoleArn }` (NEVER declare unused Parameters or hardcode IAM role ARNs).\n"
+        "- For EC2 instances/LaunchTemplates needing IAM/SSM permissions, NEVER create `AWS::IAM::Role` or `AWS::IAM::InstanceProfile`; declare `Parameters: { LabInstanceProfileName: { Type: String, Default: LabInstanceProfile } }` and set `IamInstanceProfile: { Ref: LabInstanceProfileName }`.\n"
         "- Use `python3.12` for Lambda Runtime (never EOL `nodejs14.x`) and never hardcode fake AMI IDs.\n"
         "- NEVER hardcode 12-digit account IDs, AWS regions/AZs (`us-east-1`, `us-west-2a`), VPC/Subnet/SG/AMI IDs, `KeyName: vockey`, or uncreated external ARNs.\n"
         "- Use full-form CFN intrinsics (`Ref: ...`, `Fn::GetAtt: [Id, Arn]`, `AWS::AccountId`, `AWS::Region`, `Fn::GetAZs`) and always leave a space after colons.\n\n"

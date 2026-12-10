@@ -13,6 +13,7 @@ FORBIDDEN_CFN_RESOURCE_TYPES: tuple[str, ...] = (
     "AWS::IAM::InstanceProfile",
     "AWS::Organizations::",
     "AWS::Account::",
+    "AWS::CodeBuild::",
     "AWS::EC2::EC2Fleet",
     "AWS::EC2::SpotFleet",
     "AWS::Route53::HostedZone",
@@ -100,6 +101,16 @@ def _check_block_device_mappings(
             _check_ebs_block(logical_id, item["Ebs"], violations)
 
 
+def _check_ec2_tenancy(logical_id: str, source: Any, violations: list[str]) -> None:
+    if not isinstance(source, dict):
+        return
+    tenancy = source.get("Tenancy")
+    if isinstance(tenancy, str) and tenancy.strip() and tenancy.strip().lower() != "default":
+        violations.append(
+            f"Resource '{logical_id}' Tenancy '{tenancy}' is denied in Learner Lab (only 'default' allowed)"
+        )
+
+
 def check_academy_cfn_policy(
     resources: dict[str, Any],
     forbidden_types: tuple[str, ...] = FORBIDDEN_CFN_RESOURCE_TYPES,
@@ -128,6 +139,7 @@ def check_academy_cfn_policy(
                     f"Resource '{logical_id}' InstanceType '{props.get('InstanceType')}' exceeds Learner Lab allowed sizes {ALLOWED_EC2_SIZES}"
                 )
             _check_key_name(logical_id, props, violations)
+            _check_ec2_tenancy(logical_id, props, violations)
             _check_block_device_mappings(logical_id, props.get("BlockDeviceMappings"), violations)
 
         elif res_type == "AWS::EC2::LaunchTemplate":
@@ -144,6 +156,7 @@ def check_academy_cfn_policy(
                         f"Resource '{logical_id}' uses Spot instances (On-Demand only in Learner Lab)"
                     )
                 _check_key_name(logical_id, lt_data, violations)
+                _check_ec2_tenancy(logical_id, lt_data.get("Placement"), violations)
                 _check_block_device_mappings(logical_id, lt_data.get("BlockDeviceMappings"), violations)
 
         elif res_type == "AWS::AutoScaling::LaunchConfiguration":
@@ -227,6 +240,23 @@ def check_academy_cfn_policy(
                     f"Resource '{logical_id}' Redshift NumberOfNodes={nodes} exceeds max {MAX_REDSHIFT_NODES}"
                 )
 
+        elif res_type == "AWS::EC2::PlacementGroup":
+            if str(props.get("Strategy", "")).strip().lower() == "cluster":
+                violations.append(
+                    f"Resource '{logical_id}' PlacementGroup Strategy 'cluster' is denied in Learner Lab"
+                )
+
+        elif res_type == "AWS::S3::Bucket":
+            obj_lock = props.get("ObjectLockEnabled")
+            if (
+                obj_lock is True
+                or (isinstance(obj_lock, str) and obj_lock.strip().lower() == "true")
+                or "ObjectLockConfiguration" in props
+            ):
+                violations.append(
+                    f"Resource '{logical_id}' S3 Object Lock is denied in Learner Lab"
+                )
+
         elif res_type == "AWS::Glacier::Vault":
             if "LockPolicy" in props:
                 violations.append(
@@ -241,11 +271,14 @@ def format_concise_policy_prompt() -> str:
     return (
         "=== AWS ACADEMY LEARNER LAB CONSTRAINTS ===\n"
         f"- Regions: {', '.join(ALLOWED_REGIONS)} only.\n"
-        "- Pre-created IAM/EC2 assets: IAM roles must be passed via CFN Parameter `LabRoleArn` (never hardcoded ARNs); omit `KeyName` (do NOT hardcode `vockey`, which only exists in `us-east-1`).\n"
-        "- Multi-account & cross-region portability: tasks MUST work in ANY AWS account and region — NEVER hardcode 12-digit account IDs, region/AZ names (`us-east-1`, `us-west-2a`), literal ARNs, AMI/VPC/Subnet/SG IDs, or static globally-unique S3 bucket names.\n"
-        "- Forbidden CFN types: IAM User/Group/Role/Policy/InstanceProfile (service-linked roles OK), Organizations, EC2Fleet/Spot, Route53 HostedZone, KMS Key, VPNConnection.\n"
-        "- EC2/ASG: nano/micro/small/medium/large On-Demand only; max 4 ASG instances; EBS <=100GB (gp2/gp3/sc1/standard, NO PIOPS io1/io2).\n"
+        "- Pre-created IAM/EC2 assets: IAM creation is BLOCKED — NEVER define `AWS::IAM::Role`, `AWS::IAM::Policy`, or `AWS::IAM::InstanceProfile`. "
+        "Pass roles via Parameter `LabRoleArn` (`{ Ref: LabRoleArn }`, never hardcoded ARNs); "
+        "for EC2 instance profiles, use Parameter `LabInstanceProfileName` (Default: `LabInstanceProfile`). "
+        "Omit `KeyName` (no `vockey`).\n"
+        "- Portability: NEVER hardcode account IDs, regions/AZs (`us-east-1`, `us-west-2a`), literal ARNs, AMI/VPC/Subnet/SG IDs, or static S3 bucket names.\n"
+        "- Forbidden CFN types: IAM User/Group/Role/Policy/InstanceProfile (service-linked OK), CodeBuild, Organizations, EC2Fleet/Spot, Route53 HostedZone, KMS Key, VPNConnection.\n"
+        "- EC2/ASG: nano..large On-Demand only, default tenancy, no cluster placement; max 4 ASG; EBS <=100GB (gp2/gp3/sc1/standard, NO PIOPS io1/io2).\n"
         "- RDS: lowercase Engine, nano..medium only, <=100GB, NO PIOPS, NO Enhanced Monitoring.\n"
-        "- CloudTrail: no CloudWatchLogs integration. S3 Glacier: no Vault Lock.\n"
+        "- CloudTrail: no CloudWatchLogs. S3: no Object Lock. Glacier: no Vault Lock.\n"
         f"- Prefer fast, low-cost serverless/managed services: {', '.join(BUDGET_SAFE_PREFERRED_SERVICES)}.\n"
     )

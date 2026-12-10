@@ -36,6 +36,12 @@ _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
         "Prefer fast-provisioning AWS services (<90s CloudFormation create/delete); avoid RDS DBInstance "
         "or long-stabilizing clusters in BEGINNER tasks.",
     ),
+    (
+        "iam",
+        "NEVER create AWS::IAM::Role, AWS::IAM::Policy, or AWS::IAM::InstanceProfile (blocked in AWS Academy). "
+        "Use Parameter LabRoleArn for Lambda/StepFunctions roles, and Parameter LabInstanceProfileName "
+        "(Default: LabInstanceProfile) for EC2 IamInstanceProfile.",
+    ),
 )
 
 
@@ -107,6 +113,15 @@ def distill_lessons_from_failure(
                 "check_test",
                 "Verify exact boto3 client method and parameter names before writing test_05_check.py; "
                 "always pass region_name=json_input['aws_region'].",
+            )
+        )
+    if "restricted AWS Academy type" in combined and "AWS::IAM::" in combined:
+        extracted.append(
+            (
+                "iam",
+                "NEVER create AWS::IAM::Role, AWS::IAM::Policy, or AWS::IAM::InstanceProfile (blocked in AWS Academy). "
+                "Use Parameter LabRoleArn for Lambda/StepFunctions roles, and Parameter LabInstanceProfileName "
+                "(Default: LabInstanceProfile) for EC2 IamInstanceProfile.",
             )
         )
     if "cfn-lint" in combined or "Unused parameter" in combined or "Parameters" in combined and "never used" in combined:

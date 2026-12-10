@@ -54,6 +54,11 @@ from workflow.preflight import (
     run_aws_preflight_check,
 )
 from workflow.reporting import append_workflow_phase_summary, archive_phase_output
+from workflow.retry import (
+    async_call_with_transient_bedrock_retry,
+    call_with_transient_bedrock_retry,
+    is_transient_bedrock_error,
+)
 from workflow.telemetry import (
     LiveProgressTracer,
     UsageTracker,
@@ -479,7 +484,11 @@ def run_single_task_workflow(
         "phase.generate",
         {"task.id": state.task_id, "task.topic": state.target_topic, "phase.attempt": 1},
     ):
-        gen_res = generator_agent(gen_prompt)
+        gen_res = call_with_transient_bedrock_retry(
+            lambda: generator_agent(gen_prompt),
+            on_retry=lambda *_: _reset_agent_hooks(generator_agent, clear_history=True),
+            label=f"generator[{state.task_id}]",
+        )
     if usage_tracker is not None:
         rec = usage_tracker.record_agent_result(
             task_id=state.task_id,
@@ -544,7 +553,11 @@ def run_single_task_workflow(
                     )
                     _reset_agent_hooks(reviewer_agent, clear_history=True)
                     with workflow_span("phase.fairness_review", {"task.id": state.task_id, "phase.attempt": attempt_num}):
-                        review, review_raw = review_task_fairness(reviewer_agent, task_dir)
+                        review, review_raw = call_with_transient_bedrock_retry(
+                            lambda: review_task_fairness(reviewer_agent, task_dir),
+                            on_retry=lambda *_: _reset_agent_hooks(reviewer_agent, clear_history=True),
+                            label=f"reviewer[{state.task_id}#a{attempt_num}]",
+                        )
                     if usage_tracker is not None:
                         rec = usage_tracker.record_agent_result(
                             task_id=state.task_id,
@@ -794,7 +807,11 @@ def run_single_task_workflow(
                 "phase.fix",
                 {"task.id": state.task_id, "phase.attempt": attempt, "failure.stage": stage},
             ):
-                fix_res = fixer_agent(fix_prompt)
+                fix_res = call_with_transient_bedrock_retry(
+                    lambda: fixer_agent(fix_prompt),
+                    on_retry=lambda *_: _reset_agent_hooks(fixer_agent, clear_history=True),
+                    label=f"fixer[{state.task_id}#a{attempt}]",
+                )
             if usage_tracker is not None:
                 rec = usage_tracker.record_agent_result(
                     task_id=state.task_id,
@@ -850,230 +867,285 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
     end_status = "completed"
     end_reason = "Reached max iterations"
     cumulative_cost_usd = 0.0
-    with GracefulStopController(cfg.stop_file) as stop_ctrl:
-        mcp_client = create_filesystem_mcp_client()
-        with mcp_client:
-            with optional_aws_knowledge_tools(enabled=ENABLE_AWS_KNOWLEDGE_MCP) as aws_docs_tools:
-                fs_tools = mcp_client.list_tools_sync()
-                builder_tools = [*fs_tools, *aws_docs_tools]
-                idea_agent = create_idea_agent()
-                generator_agent = create_generator_agent(mcp_tools=builder_tools)
-                fixer_agent = create_fixer_agent(mcp_tools=builder_tools)
-                reviewer_agent = create_reviewer_agent() if ENABLE_FAIRNESS_REVIEW else None
+    try:
+        with GracefulStopController(cfg.stop_file) as stop_ctrl:
+            mcp_client = create_filesystem_mcp_client()
+            with mcp_client:
+                with optional_aws_knowledge_tools(enabled=ENABLE_AWS_KNOWLEDGE_MCP) as aws_docs_tools:
+                    fs_tools = mcp_client.list_tools_sync()
+                    builder_tools = [*fs_tools, *aws_docs_tools]
+                    idea_agent = create_idea_agent()
+                    generator_agent = create_generator_agent(mcp_tools=builder_tools)
+                    fixer_agent = create_fixer_agent(mcp_tools=builder_tools)
+                    reviewer_agent = create_reviewer_agent() if ENABLE_FAIRNESS_REVIEW else None
 
-                _attach_live_tool_hooks(idea_agent, live_tracer, "idea")
-                _attach_live_tool_hooks(generator_agent, live_tracer, "generator")
-                _attach_live_tool_hooks(fixer_agent, live_tracer, "fixer")
-                _attach_live_tool_hooks(reviewer_agent, live_tracer, "reviewer")
+                    _attach_live_tool_hooks(idea_agent, live_tracer, "idea")
+                    _attach_live_tool_hooks(generator_agent, live_tracer, "generator")
+                    _attach_live_tool_hooks(fixer_agent, live_tracer, "fixer")
+                    _attach_live_tool_hooks(reviewer_agent, live_tracer, "reviewer")
 
-                for iteration in range(1, cfg.iterations + 1):
-                    if stop_ctrl.stop_requested:
-                        logger.info("Stop requested before iteration %d; exiting.", iteration)
-                        end_status = "stopped"
-                        end_reason = "Graceful stop requested"
-                        break
-                    if cfg.max_cost_usd > 0 and cumulative_cost_usd >= cfg.max_cost_usd:
-                        logger.warning(
-                            "Budget cap reached before iteration %d ($%.4f >= $%.2f); exiting.",
-                            iteration,
-                            cumulative_cost_usd,
-                            cfg.max_cost_usd,
-                        )
-                        end_status = "budget_exceeded"
-                        end_reason = (
-                            f"Cost limit reached: estimated spend ${cumulative_cost_usd:.4f} USD "
-                            f">= max budget ${cfg.max_cost_usd:.2f} USD."
-                        )
-                        break
-
-                    usage_tracker = UsageTracker(price_per_million=price_table)
-                    with workflow_span(
-                        "workflow.iteration",
-                        {"workflow.iteration": iteration, "workflow.game": PATHS.game_name},
-                    ):
-                        live_tracer.emit(
-                            "iteration_start",
-                            iteration=iteration,
-                            task_id="",
-                            topic="",
-                            phase="preflight",
-                            role="preflight",
-                            attempt=0,
-                        )
-                        try:
-                            with workflow_span("phase.preflight", {"workflow.iteration": iteration}):
-                                preflight = run_aws_preflight_check()
-                            live_tracer.emit(
-                                "phase_start",
-                                iteration=iteration,
-                                phase="idea",
-                                role="idea",
-                                attempt=1,
-                            )
-                            _reset_agent_hooks(idea_agent, clear_history=True)
-                            used_ids = (
-                                collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
-                                | idea_memory.all_used_task_ids()
-                            )
-                            with workflow_span("phase.idea", {"workflow.iteration": iteration}):
-                                concept = await generate_task_idea(
-                                    idea_agent,
-                                    idea_memory,
-                                    embedder=embedder,
-                                    used_task_ids=used_ids,
-                                    extra_task_roots=PATHS.extra_memory_roots,
-                                    usage_tracker=usage_tracker,
-                                    model_id=_agent_model_id(idea_agent, "idea"),
-                                )
-                            for rec in usage_tracker.records:
-                                if rec.role == "idea":
-                                    _emit_usage_event(live_tracer, rec)
-                            _check_budget_limit(
-                                prior_workflow_usd=cumulative_cost_usd,
-                                usage_tracker=usage_tracker,
-                                max_cost_usd=cfg.max_cost_usd,
-                                stage="after idea generation",
-                            )
-                        except BudgetExceededError as exc:
-                            logger.warning("Cost limit reached before task generation: %s", exc)
-                            cumulative_cost_usd += usage_tracker.priced_usd_subtotal()
-                            end_status = "budget_exceeded"
-                            end_reason = str(exc)
+                    for iteration in range(1, cfg.iterations + 1):
+                        if stop_ctrl.stop_requested:
+                            logger.info("Stop requested before iteration %d; exiting.", iteration)
+                            end_status = "stopped"
+                            end_reason = "Graceful stop requested"
                             break
-                        except SessionExpiredError as exc:
-                            logger.error("AWS Academy 4-hour session expired: %s", exc)
-                            end_status = "session_expired"
-                            end_reason = str(exc)
-                            break
-                        except AwsConnectivityError as exc:
-                            logger.error("AWS connectivity preflight failed: %s", exc)
-                            end_status = "connectivity_error"
-                            end_reason = str(exc)
-                            break
-
-                        variation = concept.variations[0]
-                        task_dir = PATHS.game_root / variation.task_id
-                        task_dir_preexisting = task_dir.exists()
-                        pre_stacks = set(list_active_game_stacks("aws-game-"))
-                        live_tracer.emit(
-                            "idea_selected",
-                            iteration=iteration,
-                            task_id=variation.task_id,
-                            topic=concept.concept,
-                            phase="generate",
-                        )
-                        state = InitialWorkflowState(
-                            target_topic=concept.concept,
-                            concept_description=concept.description,
-                            difficulty=variation.difficulty,
-                            objective=variation.objective,
-                            task_id=variation.task_id,
-                            task_directory=str(task_dir),
-                            max_retries=cfg.max_retries,
-                            iteration_number=iteration,
-                            workflow_started_at=started_at,
-                        )
-
-                        try:
-                            result = run_single_task_workflow(
-                                state,
-                                generator_agent=generator_agent,
-                                fixer_agent=fixer_agent,
-                                preflight_info=preflight,
-                                stop_controller=stop_ctrl,
-                                pytest_timeout_seconds=cfg.pytest_timeout_seconds,
-                                reviewer_agent=reviewer_agent,
-                                usage_tracker=usage_tracker,
-                                live_tracer=live_tracer,
-                                lessons_memory=lessons_memory,
-                                max_cost_usd=cfg.max_cost_usd,
-                                prior_workflow_usd=cumulative_cost_usd,
-                            )
-                            cumulative_cost_usd = round(
-                                cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
-                                6,
-                            )
-                            logger.info(
-                                "Iteration %d Bedrock usage summary: %s",
+                        if cfg.max_cost_usd > 0 and cumulative_cost_usd >= cfg.max_cost_usd:
+                            logger.warning(
+                                "Budget cap reached before iteration %d ($%.4f >= $%.2f); exiting.",
                                 iteration,
-                                usage_tracker.summary(),
+                                cumulative_cost_usd,
+                                cfg.max_cost_usd,
                             )
-                            if result.should_keep:
-                                idea_memory.record_success(concept, task_dir=task_dir)
-                                saved_entry = idea_memory.generated_ideas.get(concept.concept)
-                                if saved_entry is not None:
-                                    embedding_store.get_or_compute(
-                                        concept.concept,
-                                        format_concept_for_embedding(saved_entry),
-                                        embedder,
-                                    )
-                                live_tracer.emit(
-                                    "iteration_success",
-                                    iteration=iteration,
-                                    task_id=variation.task_id,
-                                    topic=concept.concept,
-                                    phase="completed",
-                                    status="passed",
-                                )
-                            else:
-                                reason = f"{result.validation.reason} | {result.test.reason}"
-                                is_permanent = any(
-                                    tok in reason
-                                    for tok in (
-                                        "restricted AWS Academy type",
-                                        "Unsupported AWS Academy",
-                                        "not allowed in Learner Lab",
-                                    )
-                                )
-                                idea_memory.record_failure(
-                                    concept.concept,
-                                    reason,
-                                    permanent=is_permanent,
-                                    concept=concept,
-                                )
-                                live_tracer.emit(
-                                    "iteration_failed",
-                                    iteration=iteration,
-                                    task_id=variation.task_id,
-                                    topic=concept.concept,
-                                    phase="failed",
-                                    status="failed",
-                                    reason=reason[:200],
-                                )
-                        except AwsConnectivityError as exc:
-                            logger.error("Environment failure in iteration %d: %s", iteration, exc)
-                            _cleanup_new_game_stacks(pre_stacks)
-                            _quarantine_environment_failure(task_dir, str(exc))
-                            idea_memory.remove_concept(concept.concept)
+                            end_status = "budget_exceeded"
+                            end_reason = (
+                                f"Cost limit reached: estimated spend ${cumulative_cost_usd:.4f} USD "
+                                f">= max budget ${cfg.max_cost_usd:.2f} USD."
+                            )
+                            break
+
+                        usage_tracker = UsageTracker(price_per_million=price_table)
+                        with workflow_span(
+                            "workflow.iteration",
+                            {"workflow.iteration": iteration, "workflow.game": PATHS.game_name},
+                        ):
                             live_tracer.emit(
-                                "iteration_env_error",
+                                "iteration_start",
+                                iteration=iteration,
+                                task_id="",
+                                topic="",
+                                phase="preflight",
+                                role="preflight",
+                                attempt=0,
+                            )
+                            try:
+                                with workflow_span("phase.preflight", {"workflow.iteration": iteration}):
+                                    preflight = run_aws_preflight_check()
+                                live_tracer.emit(
+                                    "phase_start",
+                                    iteration=iteration,
+                                    phase="idea",
+                                    role="idea",
+                                    attempt=1,
+                                )
+                                _reset_agent_hooks(idea_agent, clear_history=True)
+                                used_ids = (
+                                    collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
+                                    | idea_memory.all_used_task_ids()
+                                )
+                                with workflow_span("phase.idea", {"workflow.iteration": iteration}):
+                                    concept = await async_call_with_transient_bedrock_retry(
+                                        lambda: generate_task_idea(
+                                            idea_agent,
+                                            idea_memory,
+                                            embedder=embedder,
+                                            used_task_ids=used_ids,
+                                            extra_task_roots=PATHS.extra_memory_roots,
+                                            usage_tracker=usage_tracker,
+                                            model_id=_agent_model_id(idea_agent, "idea"),
+                                        ),
+                                        on_retry=lambda *_: _reset_agent_hooks(
+                                            idea_agent, clear_history=True
+                                        ),
+                                        label=f"idea[iter={iteration}]",
+                                    )
+                                for rec in usage_tracker.records:
+                                    if rec.role == "idea":
+                                        _emit_usage_event(live_tracer, rec)
+                                _check_budget_limit(
+                                    prior_workflow_usd=cumulative_cost_usd,
+                                    usage_tracker=usage_tracker,
+                                    max_cost_usd=cfg.max_cost_usd,
+                                    stage="after idea generation",
+                                )
+                            except BudgetExceededError as exc:
+                                logger.warning("Cost limit reached before task generation: %s", exc)
+                                cumulative_cost_usd += usage_tracker.priced_usd_subtotal()
+                                end_status = "budget_exceeded"
+                                end_reason = str(exc)
+                                break
+                            except SessionExpiredError as exc:
+                                logger.error("AWS Academy 4-hour session expired: %s", exc)
+                                end_status = "session_expired"
+                                end_reason = str(exc)
+                                break
+                            except AwsConnectivityError as exc:
+                                logger.error("AWS connectivity preflight failed: %s", exc)
+                                end_status = "connectivity_error"
+                                end_reason = str(exc)
+                                break
+                            except Exception as exc:
+                                if not is_transient_bedrock_error(exc):
+                                    raise
+                                logger.error(
+                                    "Transient Bedrock failure exhausted retries during idea phase (iteration %d): %s",
+                                    iteration,
+                                    exc,
+                                )
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    6,
+                                )
+                                live_tracer.emit(
+                                    "iteration_env_error",
+                                    iteration=iteration,
+                                    phase="idea",
+                                    reason=str(exc)[:200],
+                                )
+                                continue
+
+                            variation = concept.variations[0]
+                            task_dir = PATHS.game_root / variation.task_id
+                            task_dir_preexisting = task_dir.exists()
+                            pre_stacks = set(list_active_game_stacks("aws-game-"))
+                            live_tracer.emit(
+                                "idea_selected",
                                 iteration=iteration,
                                 task_id=variation.task_id,
-                                phase="quarantined",
-                                reason=str(exc)[:200],
+                                topic=concept.concept,
+                                phase="generate",
                             )
-                        except (WorkflowStopRequested, SessionExpiredError, BudgetExceededError) as exc:
-                            logger.warning("Iteration %d interrupted: %s", iteration, exc)
-                            cumulative_cost_usd = round(
-                                cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
-                                6,
+                            state = InitialWorkflowState(
+                                target_topic=concept.concept,
+                                concept_description=concept.description,
+                                difficulty=variation.difficulty,
+                                objective=variation.objective,
+                                task_id=variation.task_id,
+                                task_directory=str(task_dir),
+                                max_retries=cfg.max_retries,
+                                iteration_number=iteration,
+                                workflow_started_at=started_at,
                             )
-                            _cleanup_new_game_stacks(pre_stacks)
-                            _cleanup_interrupted_local_artifacts(
-                                task_dir, task_dir_preexisting=task_dir_preexisting
-                            )
-                            idea_memory.remove_concept(concept.concept)
-                            if isinstance(exc, BudgetExceededError):
-                                end_status = "budget_exceeded"
-                            elif isinstance(exc, SessionExpiredError):
-                                end_status = "session_expired"
-                            else:
-                                end_status = "stopped"
-                            end_reason = str(exc)
-                            break
 
-    live_tracer.emit("workflow_end", phase="done", status=end_status, reason=end_reason)
-    flush_strands_telemetry()
+                            try:
+                                result = run_single_task_workflow(
+                                    state,
+                                    generator_agent=generator_agent,
+                                    fixer_agent=fixer_agent,
+                                    preflight_info=preflight,
+                                    stop_controller=stop_ctrl,
+                                    pytest_timeout_seconds=cfg.pytest_timeout_seconds,
+                                    reviewer_agent=reviewer_agent,
+                                    usage_tracker=usage_tracker,
+                                    live_tracer=live_tracer,
+                                    lessons_memory=lessons_memory,
+                                    max_cost_usd=cfg.max_cost_usd,
+                                    prior_workflow_usd=cumulative_cost_usd,
+                                )
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    6,
+                                )
+                                logger.info(
+                                    "Iteration %d Bedrock usage summary: %s",
+                                    iteration,
+                                    usage_tracker.summary(),
+                                )
+                                if result.should_keep:
+                                    idea_memory.record_success(concept, task_dir=task_dir)
+                                    saved_entry = idea_memory.generated_ideas.get(concept.concept)
+                                    if saved_entry is not None:
+                                        embedding_store.get_or_compute(
+                                            concept.concept,
+                                            format_concept_for_embedding(saved_entry),
+                                            embedder,
+                                        )
+                                    live_tracer.emit(
+                                        "iteration_success",
+                                        iteration=iteration,
+                                        task_id=variation.task_id,
+                                        topic=concept.concept,
+                                        phase="completed",
+                                        status="passed",
+                                    )
+                                else:
+                                    reason = f"{result.validation.reason} | {result.test.reason}"
+                                    is_permanent = any(
+                                        tok in reason
+                                        for tok in (
+                                            "restricted AWS Academy type",
+                                            "Unsupported AWS Academy",
+                                            "not allowed in Learner Lab",
+                                        )
+                                    )
+                                    idea_memory.record_failure(
+                                        concept.concept,
+                                        reason,
+                                        permanent=is_permanent,
+                                        concept=concept,
+                                    )
+                                    live_tracer.emit(
+                                        "iteration_failed",
+                                        iteration=iteration,
+                                        task_id=variation.task_id,
+                                        topic=concept.concept,
+                                        phase="failed",
+                                        status="failed",
+                                        reason=reason[:200],
+                                    )
+                            except AwsConnectivityError as exc:
+                                logger.error("Environment failure in iteration %d: %s", iteration, exc)
+                                _cleanup_new_game_stacks(pre_stacks)
+                                _quarantine_environment_failure(task_dir, str(exc))
+                                idea_memory.remove_concept(concept.concept)
+                                live_tracer.emit(
+                                    "iteration_env_error",
+                                    iteration=iteration,
+                                    task_id=variation.task_id,
+                                    phase="quarantined",
+                                    reason=str(exc)[:200],
+                                )
+                            except (WorkflowStopRequested, SessionExpiredError, BudgetExceededError) as exc:
+                                logger.warning("Iteration %d interrupted: %s", iteration, exc)
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    6,
+                                )
+                                _cleanup_new_game_stacks(pre_stacks)
+                                _cleanup_interrupted_local_artifacts(
+                                    task_dir, task_dir_preexisting=task_dir_preexisting
+                                )
+                                idea_memory.remove_concept(concept.concept)
+                                if isinstance(exc, BudgetExceededError):
+                                    end_status = "budget_exceeded"
+                                elif isinstance(exc, SessionExpiredError):
+                                    end_status = "session_expired"
+                                else:
+                                    end_status = "stopped"
+                                end_reason = str(exc)
+                                break
+                            except Exception as exc:
+                                if not is_transient_bedrock_error(exc):
+                                    raise
+                                logger.error(
+                                    "Transient Bedrock failure exhausted retries in iteration %d (%s): %s",
+                                    iteration,
+                                    variation.task_id,
+                                    exc,
+                                )
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    6,
+                                )
+                                _cleanup_new_game_stacks(pre_stacks)
+                                _cleanup_interrupted_local_artifacts(
+                                    task_dir, task_dir_preexisting=task_dir_preexisting
+                                )
+                                idea_memory.remove_concept(concept.concept)
+                                live_tracer.emit(
+                                    "iteration_env_error",
+                                    iteration=iteration,
+                                    task_id=variation.task_id,
+                                    phase="bedrock_retry_exhausted",
+                                    reason=str(exc)[:200],
+                                )
+    except Exception as exc:
+        end_status = "error"
+        end_reason = str(exc)
+        raise
+    finally:
+        live_tracer.emit("workflow_end", phase="done", status=end_status, reason=end_reason)
+        flush_strands_telemetry()
 
 
 def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:

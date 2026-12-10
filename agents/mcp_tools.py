@@ -1,6 +1,6 @@
 """MCP client helpers for AWS Strands agents (Filesystem + AWS Knowledge MCP)."""
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import logging
 from typing import Any
 
@@ -56,19 +56,24 @@ def optional_aws_knowledge_tools(
         return
 
     client = create_aws_knowledge_mcp_client(url=url)
+    stack = ExitStack()
+    tools: list[Any] = []
     try:
-        with client:
-            tools = list(client.list_tools_sync())
-            logger.info(
-                "Loaded %d AWS Knowledge MCP tool(s): %s",
-                len(tools),
-                [getattr(t, "tool_name", str(t)) for t in tools],
-            )
-            yield tools
+        stack.enter_context(client)
+        tools = list(client.list_tools_sync())
+        logger.info(
+            "Loaded %d AWS Knowledge MCP tool(s): %s",
+            len(tools),
+            [getattr(t, "tool_name", str(t)) for t in tools],
+        )
     except Exception as exc:
+        stack.close()
         logger.warning(
             "AWS Knowledge MCP (%s) unavailable (%s); continuing without live AWS docs tools.",
             url or AWS_KNOWLEDGE_MCP_URL,
             exc,
         )
-        yield []
+        tools = []
+
+    with stack:
+        yield tools

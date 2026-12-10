@@ -1,4 +1,6 @@
 from agents.academy_policy import check_academy_cfn_policy, format_concise_policy_prompt
+from agents.aws_task_fixer_agent import get_fixer_instructions
+from agents.aws_task_generator_agent import get_generator_instructions
 
 
 def test_forbidden_resource_types():
@@ -136,4 +138,51 @@ def test_vockey_keyname_rejected_for_portability():
 def test_concise_policy_prompt_is_compact():
     text = format_concise_policy_prompt()
     assert "LabRole" in text
+    assert "LabInstanceProfile" in text
+    assert "LabInstanceProfileName" in text
+    assert "AWS::IAM::Role" in text
+    assert "AWS::IAM::InstanceProfile" in text
     assert len(text) < 1500
+
+
+def test_generator_and_fixer_prompts_include_academy_iam_and_instance_profile_rules():
+    for prompt in (get_generator_instructions(), get_fixer_instructions()):
+        assert "LabRoleArn" in prompt
+        assert "LabInstanceProfileName" in prompt
+        assert "LabInstanceProfile" in prompt
+        assert "AWS::IAM::Role" in prompt
+        assert "AWS::IAM::InstanceProfile" in prompt
+
+
+def test_voclab_policy2_denies_codebuild_object_lock_tenancy_and_cluster_placement():
+    bad = check_academy_cfn_policy(
+        {
+            "CB": {"Type": "AWS::CodeBuild::Project"},
+            "B1": {"Type": "AWS::S3::Bucket", "Properties": {"ObjectLockEnabled": True}},
+            "B2": {"Type": "AWS::S3::Bucket", "Properties": {"ObjectLockConfiguration": {"ObjectLockEnabled": "Enabled"}}},
+            "Ec2Ded": {"Type": "AWS::EC2::Instance", "Properties": {"InstanceType": "t3.micro", "Tenancy": "dedicated"}},
+            "LtHost": {
+                "Type": "AWS::EC2::LaunchTemplate",
+                "Properties": {"LaunchTemplateData": {"InstanceType": "t3.micro", "Placement": {"Tenancy": "host"}}},
+            },
+            "PgCluster": {"Type": "AWS::EC2::PlacementGroup", "Properties": {"Strategy": "cluster"}},
+        }
+    )
+    assert len(bad) == 6
+    assert any("AWS::CodeBuild::Project" in v for v in bad)
+    assert sum("Object Lock" in v for v in bad) == 2
+    assert sum("Tenancy" in v for v in bad) == 2
+    assert any("PlacementGroup" in v for v in bad)
+
+    good = check_academy_cfn_policy(
+        {
+            "B": {"Type": "AWS::S3::Bucket", "Properties": {"BucketName": "demo"}},
+            "Ec2": {"Type": "AWS::EC2::Instance", "Properties": {"InstanceType": "t3.micro", "Tenancy": "default"}},
+            "Lt": {
+                "Type": "AWS::EC2::LaunchTemplate",
+                "Properties": {"LaunchTemplateData": {"InstanceType": "t3.micro", "Placement": {"Tenancy": "default"}}},
+            },
+            "Pg": {"Type": "AWS::EC2::PlacementGroup", "Properties": {"Strategy": "spread"}},
+        }
+    )
+    assert good == []

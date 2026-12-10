@@ -1,9 +1,11 @@
 from unittest.mock import MagicMock
 
+import pytest
 from strands.models import Model
 from strands.tools.mcp import MCPClient
 from strands.vended_plugins.context_offloader import ContextOffloader
 
+import agents.mcp_tools as mcp_tools_mod
 from agents.aws_agent import create_aws_agent
 from agents.aws_task_fixer_agent import create_fixer_agent
 from agents.aws_task_generator_agent import create_generator_agent
@@ -68,3 +70,37 @@ def test_strands_agent_factories_create_agents():
     assert isinstance(knowledge_client, MCPClient)
     with optional_aws_knowledge_tools(enabled=False) as tools_disabled:
         assert tools_disabled == []
+
+
+def test_optional_aws_knowledge_tools_propagates_body_errors_and_handles_connect_error(monkeypatch):
+    events: list[str] = []
+
+    class FakeClient:
+        def __enter__(self):
+            events.append("enter")
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            events.append("exit")
+            return False
+
+        def list_tools_sync(self):
+            return ["doc_tool"]
+
+    monkeypatch.setattr(mcp_tools_mod, "create_aws_knowledge_mcp_client", lambda url=None: FakeClient())
+    with pytest.raises(ValueError, match="workflow crash"):
+        with optional_aws_knowledge_tools(enabled=True) as tools:
+            assert tools == ["doc_tool"]
+            raise ValueError("workflow crash")
+    assert events == ["enter", "exit"]
+
+    class BrokenClient:
+        def __enter__(self):
+            raise ConnectionError("offline")
+
+        def __exit__(self, exc_type, exc, tb):
+            return False
+
+    monkeypatch.setattr(mcp_tools_mod, "create_aws_knowledge_mcp_client", lambda url=None: BrokenClient())
+    with optional_aws_knowledge_tools(enabled=True) as fallback_tools:
+        assert fallback_tools == []

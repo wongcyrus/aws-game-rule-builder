@@ -11,6 +11,7 @@ from agents.aws_task_validator import validate_cfn_local, validate_task_local
 from agents.config import Paths
 from agents.task_lessons import TaskLessonsMemory, distill_lessons_from_failure
 from workflow import runner
+from workflow.retry import call_with_transient_bedrock_retry, is_transient_bedrock_error
 from workflow.models import (
     BudgetExceededError,
     InitialWorkflowState,
@@ -153,10 +154,10 @@ def test_validate_cfn_local_supports_wrong_answer_and_validate_task_local(tmp_pa
 
 def test_task_lessons_memory_distill_dedup_prune_and_prompt(tmp_path: Path):
     lessons_file = tmp_path / "task_lessons.json"
-    mem = TaskLessonsMemory(lessons_file, max_lessons=7)
-    # 5 pinned baseline lessons are created atomically
+    mem = TaskLessonsMemory(lessons_file, max_lessons=8)
+    # 6 pinned baseline lessons are created atomically
     assert lessons_file.exists()
-    assert len(mem.lessons) == 5
+    assert len(mem.lessons) == 6
 
     extracted = distill_lessons_from_failure(
         "wrong_answer",
@@ -166,17 +167,24 @@ def test_task_lessons_memory_distill_dedup_prune_and_prompt(tmp_path: Path):
     cats = {c for c, _ in extracted}
     assert {"wrong_answer", "apigateway"} <= cats
 
+    iam_extracted = distill_lessons_from_failure(
+        "cfn",
+        "Resource 'EC2InstanceRole' uses restricted AWS Academy type 'AWS::IAM::Role'",
+    )
+    assert any(cat == "iam" and "LabInstanceProfileName" in text for cat, text in iam_extracted)
+
     mem.record_lesson("custom", "Always verify DLQ RedrivePolicy maxReceiveCount")
     mem.record_lesson("custom", "Always verify DLQ RedrivePolicy maxReceiveCount")
     mem.record_lesson("extra1", "Lesson A")
     mem.record_lesson("extra2", "Lesson B")
     # Pruned to max_lessons while retaining pinned lessons
-    assert len(mem.lessons) == 7
+    assert len(mem.lessons) == 8
 
-    reloaded = TaskLessonsMemory(lessons_file, max_lessons=7)
+    reloaded = TaskLessonsMemory(lessons_file, max_lessons=8)
     prompt = reloaded.format_for_prompt()
     assert "LEARNED PITFALLS" in prompt
     assert "validate_task_local" in prompt
+    assert "LabInstanceProfileName" in prompt
 
 
 def test_fairness_cache_hit_and_early_abort_on_repeated_signature(tmp_path: Path, monkeypatch):
@@ -344,3 +352,124 @@ def test_budget_stopping_rule_defaults_to_50_usd_and_halts_before_next_llm_call(
         )
     reviewer.assert_not_called()
     fixer.assert_not_called()
+
+
+def test_transient_bedrock_error_detection_and_retry(tmp_path: Path, monkeypatch):
+    from botocore.exceptions import EventStreamError
+
+    stream_err = EventStreamError(
+        {
+            "Error": {
+                "Code": "internalServerException",
+                "Message": "The system encountered an unexpected error during processing.",
+            }
+        },
+        "ConverseStream",
+    )
+    wrapped = RuntimeError("event loop failed")
+    wrapped.__cause__ = stream_err
+
+    assert is_transient_bedrock_error(stream_err) is True
+    assert is_transient_bedrock_error(wrapped) is True
+    assert is_transient_bedrock_error(BudgetExceededError("cap reached")) is False
+    assert is_transient_bedrock_error(SessionExpiredError("expired")) is False
+    assert is_transient_bedrock_error(ValueError("bad input")) is False
+
+    attempts = {"n": 0}
+    resets: list[int] = []
+    sleeps: list[float] = []
+
+    def flaky():
+        attempts["n"] += 1
+        if attempts["n"] < 2:
+            raise wrapped
+        return "ok"
+
+    out = call_with_transient_bedrock_retry(
+        flaky,
+        max_attempts=3,
+        base_delay_seconds=2.5,
+        on_retry=lambda attempt, _exc: resets.append(attempt),
+        sleep_fn=sleeps.append,
+        label="test_flaky",
+    )
+    assert out == "ok"
+    assert attempts["n"] == 2
+    assert resets == [1]
+    assert sleeps == [2.5]
+
+    # Single-task workflow recovers when generator hits a transient ConverseStream error first.
+    paths = _patch_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
+    task_dir = paths.game_root / "903_retry_sqs"
+    task_dir.mkdir(parents=True)
+    for rel, content in {
+        "session.json": '{"stack_name": "aws-game-s", "answer_stack_name": "aws-game-a"}',
+        "instruction.md": "Create SQS queue.",
+        "setup.cfn.yaml": "Resources: {}",
+        "answer.cfn.yaml": "Resources: {}",
+        "test_05_check.py": "def test_check(json_input): assert True\n",
+    }.items():
+        (task_dir / rel).write_text(content, encoding="utf-8")
+
+    monkeypatch.setattr(
+        runner,
+        "validate_task_directory",
+        lambda tid, tdir: ValidationResult(
+            is_valid=True, reason="ok", task_id=tid, task_directory=str(tdir)
+        ),
+    )
+    monkeypatch.setattr(
+        runner,
+        "run_task_pytest",
+        lambda tid, tdir, **kw: TestResult(
+            is_valid=True, reason="ok", task_id=tid, task_directory=str(tdir), raw_output="passed"
+        ),
+    )
+    monkeypatch.setattr("workflow.retry.time.sleep", lambda _s: None)
+
+    hooks = MagicMock()
+    gen_calls = {"n": 0}
+
+    def flaky_gen(_prompt):
+        gen_calls["n"] += 1
+        flaky_gen.messages.append({"role": "user", "content": [{"text": "partial"}]})
+        if gen_calls["n"] == 1:
+            raise wrapped
+        return SimpleNamespace(
+            metrics=SimpleNamespace(
+                latest_agent_invocation=SimpleNamespace(
+                    usage={"inputTokens": 100, "outputTokens": 20, "totalTokens": 120},
+                    cycles=[object()],
+                ),
+                cycle_count=1,
+            )
+        )
+
+    flaky_gen.tool_hooks = hooks
+    flaky_gen.messages = [{"role": "assistant", "content": [{"text": "stale"}]}]
+    flaky_gen.event_loop_metrics = EventLoopMetrics()
+
+    state = InitialWorkflowState(
+        target_topic="SQS",
+        concept_description="Queues",
+        difficulty="BEGINNER",
+        objective="Create queue",
+        task_id="903_retry_sqs",
+        task_directory=str(task_dir),
+        max_retries=1,
+        iteration_number=1,
+        workflow_started_at="2026-12-10T00:00:00Z",
+    )
+    res = runner.run_single_task_workflow(
+        state,
+        generator_agent=flaky_gen,
+        fixer_agent=MagicMock(),
+        preflight_info=_preflight(),
+        reviewer_agent=None,
+    )
+    assert res.should_keep is True
+    assert gen_calls["n"] == 2
+    # Reset hooks called at start AND before retry, clearing partial message history
+    assert hooks.reset_turn_counters.call_count == 2
+    assert len(flaky_gen.messages) == 1

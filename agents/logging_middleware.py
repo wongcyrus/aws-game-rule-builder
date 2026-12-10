@@ -17,6 +17,7 @@ _MUTATING_TOOLS = frozenset({"write_file", "edit_file", "create_directory", "mov
 _STATE_SENSITIVE_READ_TOOLS = frozenset(
     {
         "validate_cfn_local",
+        "validate_task_local",
         "read_file",
         "read_text_file",
         "read_multiple_files",
