@@ -97,11 +97,10 @@ cp awsTestConfig.example.json awsTestConfig.json
 ## Running the Workflow with Live Strands OTLP Tracing & Cost Reporting
 
 ```bash
-# Optional: start local Jaeger OTLP collector & Web UI (http://localhost:16686)
+# Optional: start local Jaeger v2 OTLP collector & Web UI (http://localhost:16686)
 docker run -d --rm --name strands-jaeger \
-  -e COLLECTOR_OTLP_ENABLED=true \
   -p 16686:16686 -p 4317:4317 -p 4318:4318 \
-  jaegertracing/all-in-one:latest
+  jaegertracing/jaeger:latest
 
 # Generate and live-verify new tasks with live OTLP streaming + real-time progress trace
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
