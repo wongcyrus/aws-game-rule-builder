@@ -479,3 +479,52 @@ def test_validate_cfn_local_compact_jinja_sample_avoids_lambda_length_false_posi
     )
     res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
     assert res["is_valid"] is True, f"Unexpected errors: {res['errors']}"
+
+
+def test_validate_task_directory_rejects_cloudformation_only_instruction_and_allows_cfn_tasks(tmp_path: Path):
+    bad_task = tmp_path / "104_secretsmanager_beginner"
+    _create_valid_task(bad_task)
+    for bad_text in (
+        "Deploy a CloudFormation stack that creates queue {{queue_name}}.",
+        "Create a stack with Parameter LabRoleArn and queue {{queue_name}}.",
+        "Write a template for queue {{queue_name}}.",
+    ):
+        (bad_task / "instruction.md").write_text(bad_text, encoding="utf-8")
+        res = validate_task_directory(bad_task.name, bad_task)
+        assert res.is_valid is False
+        assert "tool-agnostic" in res.reason
+
+    # Tool-agnostic instruction mentioning LabRole passes.
+    (bad_task / "instruction.md").write_text(
+        "Create SQS queue {{queue_name}} using the AWS Console, CLI, SDK, or IaC and attach role LabRole.",
+        encoding="utf-8",
+    )
+    ok_res = validate_task_directory(bad_task.name, bad_task)
+    assert ok_res.is_valid is True, ok_res.reason
+
+    # CloudFormation-focused task directories remain allowed to mention CloudFormation.
+    cfn_task = tmp_path / "201_cloudformation_beginner"
+    _create_valid_task(cfn_task)
+    (cfn_task / "instruction.md").write_text(
+        "Deploy a CloudFormation stack creating queue {{queue_name}}.",
+        encoding="utf-8",
+    )
+    cfn_res = validate_task_directory(cfn_task.name, cfn_task)
+    assert cfn_res.is_valid is True, cfn_res.reason
+
+
+def test_validate_task_directory_rejects_answer_stack_name_in_check_test(tmp_path: Path):
+    task_dir = tmp_path / "105_sqs_check_leak"
+    _create_valid_task(task_dir)
+    (task_dir / "test_05_check.py").write_text(
+        "import boto3\n\n"
+        "def test_check(json_input):\n"
+        "    cfn = boto3.client('cloudformation', region_name=json_input['aws_region'])\n"
+        "    cfn.describe_stacks(StackName=json_input['answer_stack_name'])\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    assert sqs.get_queue_url(QueueName=json_input['queue_name'])['QueueUrl']\n",
+        encoding="utf-8",
+    )
+    res = validate_task_directory(task_dir.name, task_dir)
+    assert res.is_valid is False
+    assert "answer_stack_name" in res.reason

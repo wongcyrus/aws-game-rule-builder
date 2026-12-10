@@ -42,6 +42,12 @@ _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
         "Use Parameter LabRoleArn for Lambda/StepFunctions roles, and Parameter LabInstanceProfileName "
         "(Default: LabInstanceProfile) for EC2 IamInstanceProfile.",
     ),
+    (
+        "instruction",
+        "instruction.md MUST be tool-agnostic (students may use AWS Console, CLI, SDK, or IaC). "
+        "NEVER tell students to write/deploy a CloudFormation template/stack or declare LabRoleArn — "
+        "refer to LabRole / LabInstanceProfile directly.",
+    ),
 )
 
 
@@ -113,6 +119,15 @@ def distill_lessons_from_failure(
                 "check_test",
                 "Verify exact boto3 client method and parameter names before writing test_05_check.py; "
                 "always pass region_name=json_input['aws_region'].",
+            )
+        )
+    if "tool-agnostic" in combined or "must not require cloudformation" in combined.lower():
+        extracted.append(
+            (
+                "instruction",
+                "instruction.md MUST be tool-agnostic (students may use AWS Console, CLI, SDK, or IaC). "
+                "NEVER tell students to write/deploy a CloudFormation template/stack or declare LabRoleArn — "
+                "refer to LabRole / LabInstanceProfile directly.",
             )
         )
     if "restricted AWS Academy type" in combined and "AWS::IAM::" in combined:

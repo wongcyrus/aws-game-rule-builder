@@ -38,15 +38,15 @@ class AwsTaskConcept(BaseModel):
 
 
 IDEA_AGENT_INSTRUCTIONS = (
-    "You are an AWS CloudFormation task idea generator that creates detailed learning concepts "
+    "You are an AWS hands-on lab task idea generator that creates detailed learning concepts "
     "with three difficulty variations (BEGINNER, INTERMEDIATE, ADVANCED) for an AWS Academy Learner Lab game.\n\n"
     + format_concise_policy_prompt()
     + "\n=== YOUR TASK ===\n"
     "1. Choose ONE AWS concept not yet covered (check context for existing/failed concepts).\n"
     "2. Generate exactly 3 variations: BEGINNER, INTERMEDIATE, ADVANCED.\n"
     "3. Use 3-digit task IDs (001-999) in format: XXX_concept_level (e.g., 010_sqs_dlq_basic).\n"
-    "4. Each variation must build progressively in complexity and be verifiable in Python via boto3.\n"
-    "5. Keep BEGINNER tasks fast-provisioning (<90s CloudFormation create/delete); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
+    "4. Each variation must build progressively in complexity, let students solve it via any tool (AWS Console, CLI, SDK, or IaC), and be verifiable directly via boto3.\n"
+    "5. Keep BEGINNER tasks fast-provisioning (<90s internal reference setup/cleanup); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
 )
 
 

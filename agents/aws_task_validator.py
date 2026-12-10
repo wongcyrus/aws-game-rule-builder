@@ -25,6 +25,11 @@ _TEST_HARNESS_REF_RE = re.compile(
     r"\b(?:setup|answer|wrong_answer)\.cfn\.yaml\b|\bsession\.json\b|\banswer_stack_name\b|\bpytest\b",
     re.IGNORECASE,
 )
+_CFN_IN_INSTRUCTION_RE = re.compile(
+    r"\b(?:cloudformation|cfn-?lint|LabRoleArn|LabInstanceProfileName|LatestAmiId|Fn::(?:Sub|GetAtt|Join|Ref))\b|"
+    r"\b(?:deploy|create|write|build|delete)\s+(?:a|an|one|your|the)\s+(?:single\s+)?(?:aws\s+)?(?:cloudformation\s+)?(?:stack|template)\b",
+    re.IGNORECASE,
+)
 _HARDCODED_ACCOUNT_ID_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
 _HARDCODED_REGION_RE = re.compile(
     r"\b(?:us|eu|ap|sa|ca|me|af|il)-(?:north|south|east|west|central|northeast|northwest|southeast|southwest)-\d[a-z]?\b",
@@ -174,6 +179,15 @@ def _validate_instruction_md(instruction_path: Path, session_data: dict[str, Any
         errors.append(
             f"instruction.md must be student-facing and must not reference internal test harness item '{harness_match.group(0)}'"
         )
+
+    task_name_lower = instruction_path.parent.name.lower()
+    if "cloudformation" not in task_name_lower and "cfn" not in task_name_lower:
+        cfn_match = _CFN_IN_INSTRUCTION_RE.search(raw_text)
+        if cfn_match:
+            errors.append(
+                "instruction.md must be tool-agnostic (students can use AWS Console, CLI, SDK, or IaC) "
+                f"and must not require CloudFormation or mention '{cfn_match.group(0)}'"
+            )
 
     errors.extend(
         _validate_portability(
@@ -429,6 +443,11 @@ def _validate_test_05_check(check_path: Path, session_keys: set[str]) -> list[st
     if "describe_stacks" in source and source.count("boto3.client(") <= 1 and "cloudformation" in source:
         errors.append(
             "test_05_check.py must verify actual AWS service resources directly, not only CloudFormation stack status"
+        )
+    check_task_lower = check_path.parent.name.lower()
+    if "cloudformation" not in check_task_lower and "cfn" not in check_task_lower and "answer_stack_name" in source:
+        errors.append(
+            "test_05_check.py must not depend on answer_stack_name because students may solve tasks without CloudFormation"
         )
     return errors
 

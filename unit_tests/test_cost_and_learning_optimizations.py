@@ -155,9 +155,9 @@ def test_validate_cfn_local_supports_wrong_answer_and_validate_task_local(tmp_pa
 def test_task_lessons_memory_distill_dedup_prune_and_prompt(tmp_path: Path):
     lessons_file = tmp_path / "task_lessons.json"
     mem = TaskLessonsMemory(lessons_file, max_lessons=8)
-    # 6 pinned baseline lessons are created atomically
+    # 7 pinned baseline lessons are created atomically
     assert lessons_file.exists()
-    assert len(mem.lessons) == 6
+    assert len(mem.lessons) == 7
 
     extracted = distill_lessons_from_failure(
         "wrong_answer",
@@ -185,6 +185,7 @@ def test_task_lessons_memory_distill_dedup_prune_and_prompt(tmp_path: Path):
     assert "LEARNED PITFALLS" in prompt
     assert "validate_task_local" in prompt
     assert "LabInstanceProfileName" in prompt
+    assert "tool-agnostic" in prompt
 
 
 def test_fairness_cache_hit_and_early_abort_on_repeated_signature(tmp_path: Path, monkeypatch):
