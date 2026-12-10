@@ -516,3 +516,63 @@ async def test_generate_task_idea_balances_overrepresented_archetype(tmp_path: P
     assert len(prompts) == 2
     assert "REJECTED candidate 'New SQS Queue'" in prompts[1]
     assert res.variations[0].task_type == "modify"
+
+
+@pytest.mark.asyncio
+async def test_generate_task_idea_guides_multiword_scenario_names_when_service_covered(
+    tmp_path: Path,
+):
+    from agents.aws_task_idea_agent import AwsTaskConcept, TaskIdeasMemory, TaskVariation
+    from workflow.idea_generator import generate_task_idea
+
+    memory = TaskIdeasMemory(memory_file=tmp_path / "mem.json")
+    memory.generated_ideas["kinesis"] = {
+        "concept": "kinesis",
+        "aws_services": ["kinesis"],
+        "variations": [{"task_id": "140_kinesis_beginner", "task_type": "create"}],
+    }
+
+    prompts: list[str] = []
+
+    class ScenarioAgent:
+        def structured_output(self, _cls, prompt):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                return AwsTaskConcept(
+                    concept="Kinesis",
+                    tags=["kinesis"],
+                    description="Bare service name should be rejected",
+                    variations=[
+                        TaskVariation(
+                            task_id="167_kinesis_debug",
+                            difficulty="BEGINNER",
+                            title="Kinesis",
+                            objective="Kinesis",
+                            key_skills=["kinesis"],
+                            estimated_time=10,
+                            task_type="debug",
+                        )
+                    ],
+                )
+            return AwsTaskConcept(
+                concept="Kinesis Retention Period Debug",
+                tags=["kinesis", "retention", "debug"],
+                description="Fix stream retention hours mismatch on an existing Kinesis stream",
+                variations=[
+                    TaskVariation(
+                        task_id="167_kinesis_retention_debug",
+                        difficulty="BEGINNER",
+                        title="Fix Kinesis Stream Retention Period",
+                        objective="Increase retention hours from 24 to 48",
+                        key_skills=["kinesis", "debugging"],
+                        estimated_time=10,
+                        task_type="debug",
+                    )
+                ],
+            )
+
+    res = await generate_task_idea(ScenarioAgent(), memory)
+    assert len(prompts) == 2
+    assert "NEVER use a bare AWS service name" in prompts[0]
+    assert "NEVER a bare service name" in prompts[1]
+    assert res.concept == "Kinesis Retention Period Debug"

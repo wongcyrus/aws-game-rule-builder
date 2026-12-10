@@ -33,7 +33,13 @@ class TaskVariation(BaseModel):
 class AwsTaskConcept(BaseModel):
     """Complete AWS CloudFormation task concept with multiple difficulty variations."""
 
-    concept: str = Field(description="Core AWS service/concept name")
+    concept: str = Field(
+        description=(
+            "Specific 3-6 word AWS scenario/feature name (e.g., 'SQS Dead-Letter Queue Redrive', "
+            "'API Gateway Usage Plan Throttling', 'DynamoDB GSI Projection Debug') — NEVER a bare "
+            "AWS service name like 'SQS', 'Kinesis', or 'API Gateway'."
+        )
+    )
     tags: list[str] = Field(description="Relevant tags (e.g., vpc, sqs, sns, s3, dynamodb, lambda)")
     description: str = Field(description="General description of the concept")
     variations: list[TaskVariation] = Field(
@@ -46,15 +52,18 @@ IDEA_AGENT_INSTRUCTIONS = (
     "with three difficulty variations (BEGINNER, INTERMEDIATE, ADVANCED) for an AWS Academy Learner Lab game.\n\n"
     + format_concise_policy_prompt()
     + "\n=== YOUR TASK ===\n"
-    "1. Choose ONE AWS concept not yet covered (check context for existing/failed concepts).\n"
-    "2. Generate exactly 3 variations: BEGINNER, INTERMEDIATE, ADVANCED.\n"
-    "3. Use 3-digit task IDs (001-999) in format: XXX_concept_level (e.g., 010_sqs_dlq_basic).\n"
-    "4. Each variation must build progressively in complexity, let students solve it via any tool (AWS Console, CLI, SDK, or IaC), and be verifiable directly via boto3.\n"
-    "5. Design variations using one of the 3 stateful archetypes (`task_type`):\n"
+    "1. Choose ONE specific, distinct AWS hands-on scenario NOT yet covered (check context for existing/failed concepts). "
+    "You MAY reuse an already-covered AWS service as long as you target a DIFFERENT feature, integration, or failure mode "
+    "(e.g., SQS DLQ redrive, DynamoDB GSI query, S3 event notifications, CloudWatch metric filters, EventBridge targets, VPC route tables).\n"
+    "2. Name `concept` after the specific 3-6 word scenario/feature (NEVER a bare service name like 'SQS', 'Kinesis', or 'API Gateway').\n"
+    "3. Generate exactly 3 variations: BEGINNER, INTERMEDIATE, ADVANCED.\n"
+    "4. Use 3-digit task IDs (001-999) in format: XXX_concept_level (e.g., 010_sqs_dlq_basic).\n"
+    "5. Each variation must build progressively in complexity, let students solve it via any tool (AWS Console, CLI, SDK, or IaC), and be verifiable directly via boto3.\n"
+    "6. Design variations using one of the 3 stateful archetypes (`task_type`):\n"
     "   - `create`: student creates new resources from scratch (`setup.cfn.yaml` empty).\n"
     "   - `modify`: `setup.cfn.yaml` pre-creates misconfigured resources (wrong timeout, encryption, retention, tag, etc.) and student updates them.\n"
     "   - `debug`: `setup.cfn.yaml` pre-creates a broken integration (e.g., bad Lambda env var, missing permission, broken SQS/DynamoDB target) verified by a live `test_04_challenge.py` trigger before `test_05_check.py` checks DB/queue/logs.\n"
-    "6. Keep BEGINNER tasks fast-provisioning (<90s internal reference setup/cleanup); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
+    "7. Keep BEGINNER tasks fast-provisioning (<90s internal reference setup/cleanup); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
 )
 
 

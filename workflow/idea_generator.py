@@ -126,7 +126,7 @@ async def generate_task_idea(
     idea_agent,
     idea_memory: TaskIdeasMemory,
     *,
-    max_attempts: int = 4,
+    max_attempts: int = 6,
     cosine_threshold: float = 0.70,
     jaccard_threshold: float = 0.65,
     embedder: Any | None = None,
@@ -154,8 +154,11 @@ async def generate_task_idea(
     combined_used_ids = set(used_task_ids or set()) | idea_memory.all_used_task_ids()
 
     base_prompt = (
-        "Suggest ONE new and unique AWS hands-on lab task concept for an AWS Academy Learner Lab game. "
-        "Choose a concept that is NOT already covered."
+        "Suggest ONE new and unique AWS hands-on lab task scenario for an AWS Academy Learner Lab game. "
+        "You MUST set `concept` to a specific 3-6 word scenario/feature name (e.g., 'SQS Dead-Letter Queue Redrive', "
+        "'API Gateway Usage Plan Throttling', 'EventBridge Scheduled Lambda Debug') — NEVER use a bare AWS service "
+        "name like 'SQS', 'Kinesis', 'API Gateway', or 'Step Functions'. "
+        "Reusing an already-covered AWS service with a genuinely different feature, integration, or failure mode is encouraged."
     )
     base_prompt += (
         f"\n\nYou MUST set variations[0].task_type to '{target_archetype}' "
@@ -249,7 +252,8 @@ async def generate_task_idea(
         )
         rejection_feedback += (
             f"\n- REJECTED candidate '{candidate.concept}': {novelty.reason}. "
-            "Propose a genuinely different AWS service and pattern."
+            "Set `concept` to a specific 3-6 word scenario/feature name (NEVER a bare service name like "
+            "'Kinesis' or 'API Gateway') and target a genuinely different AWS feature, integration, or failure mode."
         )
 
     raise ValueError(
