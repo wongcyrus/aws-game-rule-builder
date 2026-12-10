@@ -171,3 +171,139 @@ def test_build_pack_metadata_writes_metadata_catalog_and_sanitized_report(tmp_pa
     assert (task_dir / "metadata.json").exists()
     assert (tmp_path / "tests" / "sample" / "catalog.json").exists()
     assert (tmp_path / "reports" / "pack_verification_report_sample.md").exists()
+
+
+def test_live_verification_is_incremental_by_default_and_supports_full_reset(tmp_path: Path, monkeypatch):
+    t1 = tmp_path / "tests" / "sample" / "001_task_one"
+    t2 = tmp_path / "tests" / "sample" / "002_task_two"
+    _create_sample_task(t1)
+    _create_sample_task(t2)
+
+    calls: list[str] = []
+    fail_tasks: set[str] = {"002_task_two"}
+
+    def _fake_verify_live(task_dir: Path, *, pytest_rootdir: Path, timeout_seconds: int = 600):
+        calls.append(task_dir.name)
+        certified = task_dir.name not in fail_tasks
+        return {
+            "source": "live_pytest_junit",
+            "verified_at": "2026-12-11T01:00:00Z",
+            "answer_passed": certified,
+            "skip_answer_check_failed": True,
+            "wrong_answer_check_failed": True,
+            "certified": certified,
+            "setup_seconds_estimate": 18 if task_dir.name == "001_task_one" else 24,
+            "phase_durations_seconds": {"test_setup": 15.0, "test_ready": 3.0},
+        }
+
+    monkeypatch.setattr("agents.task_metadata.verify_task_live_junit", _fake_verify_live)
+
+    # Run 1 (incremental): both unverified -> runs both; t1 certified, t2 fails
+    cat1 = build_pack_metadata(repo_root=tmp_path, game="sample", verify_live=True)
+    assert calls == ["001_task_one", "002_task_two"]
+    assert cat1["live_run"]["mode"] == "incremental"
+    assert cat1["live_run"]["ran"] == 2
+    assert cat1["live_run"]["skipped_cached"] == 0
+    assert cat1["live_run"]["certified"] == 1
+    assert cat1["live_run"]["failed"] == 1
+    assert cat1["live_run"]["reasons"] == {
+        "001_task_one": "unverified",
+        "002_task_two": "unverified",
+    }
+
+    # Run 2 (incremental): t2 now passes; t1 MUST be skipped (cached), t2 retried (not certified)
+    calls.clear()
+    fail_tasks.clear()
+    cat2 = build_pack_metadata(repo_root=tmp_path, game="sample", verify_live=True)
+    assert calls == ["002_task_two"]
+    assert cat2["live_run"]["ran"] == 1
+    assert cat2["live_run"]["skipped_cached"] == 1
+    assert cat2["live_run"]["certified"] == 1
+    assert cat2["live_run"]["reasons"] == {
+        "001_task_one": "cached",
+        "002_task_two": "previous_run_not_certified",
+    }
+    # Cached QA verification for t1 must be preserved in pack_verification_report_sample.json
+    qa = json.loads((tmp_path / "reports" / "pack_verification_report_sample.json").read_text())
+    qa_by_id = {row["task_id"]: row for row in qa["tasks"]}
+    assert qa_by_id["001_task_one"]["verification"]["source"] == "live_pytest_junit"
+    assert qa_by_id["001_task_one"]["verification"]["certified"] is True
+    assert qa_by_id["002_task_two"]["verification"]["certified"] is True
+
+    # Run 3 (incremental): both unchanged & certified -> 0 live runs!
+    calls.clear()
+    cat3 = build_pack_metadata(repo_root=tmp_path, game="sample", verify_live=True)
+    assert calls == []
+    assert cat3["live_run"]["ran"] == 0
+    assert cat3["live_run"]["skipped_cached"] == 2
+
+    # Run 4 (incremental after editing t1): only t1 re-runs (content_changed), t2 stays cached
+    calls.clear()
+    (t1 / "instruction.md").write_text("# Fix Lambda DynamoDB Writer v2\nUpdated instructions.\n")
+    cat4 = build_pack_metadata(repo_root=tmp_path, game="sample", verify_live=True)
+    assert calls == ["001_task_one"]
+    assert cat4["live_run"]["reasons"] == {
+        "001_task_one": "content_changed",
+        "002_task_two": "cached",
+    }
+
+    # Run 5 (full_reset=True): re-runs ALL tasks from scratch, while preserving manual fields
+    m1_path = t1 / "metadata.json"
+    m1 = json.loads(m1_path.read_text())
+    m1["estimated_minutes"] = 45
+    m1["provenance"]["estimated_minutes"] = "manual"
+    m1_path.write_text(json.dumps(m1))
+
+    calls.clear()
+    cat5 = build_pack_metadata(repo_root=tmp_path, game="sample", verify_live=True, full_reset=True)
+    assert calls == ["001_task_one", "002_task_two"]
+    assert cat5["live_run"]["mode"] == "full_reset"
+    assert cat5["live_run"]["ran"] == 2
+    assert cat5["live_run"]["skipped_cached"] == 0
+    assert json.loads(m1_path.read_text())["estimated_minutes"] == 45
+
+
+def test_live_verification_checkpoints_per_task_so_interrupted_run_resumes(tmp_path: Path, monkeypatch):
+    t1 = tmp_path / "tests" / "sample" / "001_task_one"
+    t2 = tmp_path / "tests" / "sample" / "002_task_two"
+    _create_sample_task(t1)
+    _create_sample_task(t2)
+
+    calls: list[str] = []
+    crash_on_second = True
+
+    def _flaky_verify_live(task_dir: Path, *, pytest_rootdir: Path, timeout_seconds: int = 600):
+        calls.append(task_dir.name)
+        if crash_on_second and task_dir.name == "002_task_two":
+            raise RuntimeError("ExpiredTokenException")
+        return {
+            "source": "live_pytest_junit",
+            "verified_at": "2026-12-11T01:05:00Z",
+            "answer_passed": True,
+            "skip_answer_check_failed": True,
+            "wrong_answer_check_failed": None,
+            "certified": True,
+            "setup_seconds_estimate": 15,
+            "phase_durations_seconds": {"test_setup": 12.0, "test_ready": 3.0},
+        }
+
+    monkeypatch.setattr("agents.task_metadata.verify_task_live_junit", _flaky_verify_live)
+
+    # First attempt crashes on task 2 after task 1 is checkpointed
+    try:
+        build_pack_metadata(repo_root=tmp_path, game="sample", verify_live=True)
+        assert False, "Expected RuntimeError on task 2"
+    except RuntimeError:
+        pass
+
+    assert (t1 / "metadata.json").exists()
+    assert json.loads((t1 / "metadata.json").read_text())["provenance"]["verification"] == "live_pytest_junit"
+
+    # Resume after refreshing credentials: skips task 1 and runs only task 2
+    calls.clear()
+    crash_on_second = False
+    cat = build_pack_metadata(repo_root=tmp_path, game="sample", verify_live=True)
+    assert calls == ["002_task_two"]
+    assert cat["live_run"]["skipped_cached"] == 1
+    assert cat["live_run"]["ran"] == 1
+    assert cat["live_run"]["certified"] == 1

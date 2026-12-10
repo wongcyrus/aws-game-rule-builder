@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -93,6 +94,62 @@ def sanitize_text(text: str) -> str:
 
 def _now_utc_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+_HASH_EXCLUDED_NAMES = {
+    "metadata.json",
+    "test_result.txt",
+    "no_answer_test_result.txt",
+    "wrong_answer_test_result.txt",
+}
+
+
+def compute_task_content_hash(task_dir: Path) -> str:
+    """Compute a deterministic SHA-256 fingerprint of a task's functional files."""
+    hasher = hashlib.sha256()
+    files: list[Path] = []
+    for p in sorted(task_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        rel = p.relative_to(task_dir)
+        if any(part in {"__pycache__", ".pytest_cache"} for part in rel.parts):
+            continue
+        if rel.name in _HASH_EXCLUDED_NAMES or rel.name.endswith(".gen.yaml") or rel.suffix in {".pyc", ".pyo"}:
+            continue
+        if rel.suffix in {".py", ".yaml", ".yml", ".json", ".md"}:
+            files.append(p)
+    for p in files:
+        rel_posix = p.relative_to(task_dir).as_posix()
+        hasher.update(rel_posix.encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(p.read_bytes())
+        hasher.update(b"\x00")
+    return hasher.hexdigest()[:16]
+
+
+def should_run_live_verification(
+    existing_meta: dict[str, Any] | None,
+    current_content_hash: str,
+    *,
+    full_reset: bool = False,
+) -> tuple[bool, str]:
+    """Decide whether a task needs live 3-mode pytest in incremental vs full-reset mode.
+
+    Returns (should_run, reason).
+    """
+    if full_reset:
+        return True, "full_reset"
+    if not existing_meta:
+        return True, "unverified"
+    prov = existing_meta.get("provenance") or {}
+    if prov.get("verification") != "live_pytest_junit":
+        return True, "unverified"
+    recorded_hash = str(prov.get("live_verified_sha256") or "")
+    if not recorded_hash:
+        return True, "previous_run_not_certified"
+    if recorded_hash != current_content_hash:
+        return True, "content_changed"
+    return False, "cached"
 
 
 def _can_override(existing_source: str | None, new_source: str, *, force: bool = False) -> bool:
@@ -525,6 +582,8 @@ def build_task_metadata(
     else:
         ver_src = "default"
 
+    current_hash = compute_task_content_hash(task_dir)
+
     out: dict[str, Any] = dict(existing)
     prov: dict[str, str] = dict(existing_prov)
 
@@ -548,6 +607,12 @@ def build_task_metadata(
         prov["verification"] = ver_src
         if live_verification is not None:
             out["verified_at"] = live_verification.get("verified_at", _now_utc_iso())
+            if live_verification.get("certified") is True:
+                prov["live_verified_sha256"] = current_hash
+            else:
+                prov.pop("live_verified_sha256", None)
+
+    prov["content_sha256"] = current_hash
 
     # Deterministic student-safe tags derived from final fields
     final_services = out.get("services") or []
@@ -566,76 +631,31 @@ def build_task_metadata(
     return out
 
 
-def build_pack_metadata(
+def _load_existing_qa_map(report_dir: Path, game: str) -> dict[str, dict[str, Any]]:
+    report_path = report_dir / f"pack_verification_report_{game}.json"
+    if not report_path.exists():
+        return {}
+    try:
+        data = json.loads(report_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for row in data.get("tasks") or []:
+        if isinstance(row, dict) and row.get("task_id"):
+            out[str(row["task_id"])] = row
+    return out
+
+
+def _write_pack_outputs(
     *,
-    repo_root: Path,
     game: str,
-    reports_root: Path | None = None,
-    verify_live: bool = False,
-    task_filter: set[str] | None = None,
-    force: bool = False,
-    write_catalog: bool = True,
+    game_root: Path,
+    report_dir: Path,
+    catalog_tasks: list[dict[str, Any]],
+    qa_entries: list[dict[str, Any]],
+    write_catalog: bool,
+    live_run_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Generate/update metadata.json for all tasks in <repo_root>/tests/<game> plus catalog & QA report."""
-    game_root = repo_root / "tests" / game
-    if not game_root.exists():
-        raise FileNotFoundError(f"Game directory not found: {game_root}")
-
-    memory_lookup = _load_memory_lookup(game_root)
-    trace_estimates = _load_trace_setup_estimates(reports_root)
-
-    task_dirs = sorted(
-        p.parent for p in game_root.glob("*/session.json") if p.parent.is_dir()
-    )
-    catalog_tasks: list[dict[str, Any]] = []
-    qa_entries: list[dict[str, Any]] = []
-
-    for task_dir in task_dirs:
-        tid = task_dir.name
-        if task_filter and not any(tid == f or tid.startswith(f"{f}_") or f in tid for f in task_filter):
-            # Still include existing metadata in catalog if present
-            existing_meta = task_dir / "metadata.json"
-            if existing_meta.exists():
-                catalog_tasks.append(json.loads(existing_meta.read_text(encoding="utf-8")))
-            continue
-
-        mem_entry, mem_var = memory_lookup.get(tid, (None, None))
-        art_ver = _parse_artifact_verification(reports_root, tid)
-        live_ver: dict[str, Any] | None = None
-        if verify_live:
-            live_ver = verify_task_live_junit(task_dir, pytest_rootdir=repo_root)
-
-        meta = build_task_metadata(
-            task_dir,
-            memory_entry=mem_entry,
-            memory_var=mem_var,
-            trace_setup_seconds=trace_estimates.get(tid),
-            artifact_verification=art_ver,
-            live_verification=live_ver,
-            force=force,
-        )
-        _atomic_write_json(task_dir / "metadata.json", meta)
-        catalog_tasks.append(meta)
-
-        qa_row: dict[str, Any] = {
-            "task_id": tid,
-            "title": meta["title"],
-            "category": meta["category"],
-            "task_type": meta["task_type"],
-            "difficulty": meta["difficulty"],
-            "estimated_minutes": meta["estimated_minutes"],
-            "setup_seconds_estimate": meta["setup_seconds_estimate"],
-            "services": meta["services"],
-            "provenance": meta["provenance"],
-        }
-        if live_ver is not None:
-            qa_row["verification"] = live_ver
-        elif art_ver is not None:
-            qa_row["verification"] = art_ver
-        else:
-            qa_row["verification"] = {"source": "default", "certified": None}
-        qa_entries.append(qa_row)
-
     by_category: dict[str, int] = {}
     by_archetype: dict[str, int] = {}
     by_difficulty: dict[str, int] = {}
@@ -644,10 +664,11 @@ def build_pack_metadata(
         by_archetype[t["task_type"]] = by_archetype.get(t["task_type"], 0) + 1
         by_difficulty[t["difficulty"]] = by_difficulty.get(t["difficulty"], 0) + 1
 
-    catalog = {
+    generated_at = _now_utc_iso()
+    catalog: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "game": game,
-        "generated_at": _now_utc_iso(),
+        "generated_at": generated_at,
         "total_tasks": len(catalog_tasks),
         "summary": {
             "by_category": dict(sorted(by_category.items())),
@@ -656,34 +677,48 @@ def build_pack_metadata(
         },
         "tasks": catalog_tasks,
     }
+    if live_run_summary is not None:
+        catalog["live_run"] = live_run_summary
     if write_catalog:
         _atomic_write_json(game_root / "catalog.json", catalog)
 
-    # Write sanitized verification/catalog QA report
-    report_dir = (reports_root / "reports") if (reports_root and (reports_root / "reports").exists()) else (reports_root or (repo_root / "reports"))
     report_dir.mkdir(parents=True, exist_ok=True)
-    qa_payload = {
+    qa_payload: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "game": game,
-        "generated_at": _now_utc_iso(),
+        "generated_at": generated_at,
         "total_tasks": len(qa_entries),
         "summary": catalog["summary"],
         "tasks": qa_entries,
     }
+    if live_run_summary is not None:
+        qa_payload["live_run"] = live_run_summary
     sanitized_json = sanitize_text(json.dumps(qa_payload, indent=2)) + "\n"
     (report_dir / f"pack_verification_report_{game}.json").write_text(sanitized_json, encoding="utf-8")
 
     md_lines = [
         f"# Task Catalog & Verification Report (`{game}`)",
         "",
-        f"- **Generated (UTC)**: `{qa_payload['generated_at']}`",
+        f"- **Generated (UTC)**: `{generated_at}`",
         f"- **Total Tasks**: `{len(qa_entries)}`",
         f"- **Archetypes**: `{catalog['summary']['by_archetype']}`",
         f"- **Categories**: `{catalog['summary']['by_category']}`",
-        "",
-        "| Task ID | Title | Category | Type | Difficulty | Est. Min (Source) | Setup Sec (Source) | Services | Verification Source |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
+    if live_run_summary is not None:
+        md_lines.append(
+            f"- **Last Live Run**: `mode={live_run_summary['mode']}`, "
+            f"`ran={live_run_summary['ran']}`, "
+            f"`skipped_cached={live_run_summary['skipped_cached']}`, "
+            f"`certified={live_run_summary['certified']}`, "
+            f"`failed={live_run_summary['failed']}`"
+        )
+    md_lines.extend(
+        [
+            "",
+            "| Task ID | Title | Category | Type | Difficulty | Est. Min (Source) | Setup Sec (Source) | Services | Verification Source |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        ]
+    )
     for r in qa_entries:
         p = r["provenance"]
         svcs = ", ".join(r["services"])
@@ -698,3 +733,167 @@ def build_pack_metadata(
         encoding="utf-8",
     )
     return catalog
+
+
+def build_pack_metadata(
+    *,
+    repo_root: Path,
+    game: str,
+    reports_root: Path | None = None,
+    verify_live: bool = False,
+    task_filter: set[str] | None = None,
+    force: bool = False,
+    full_reset: bool = False,
+    write_catalog: bool = True,
+    progress_callback: Any | None = None,
+) -> dict[str, Any]:
+    """Generate/update metadata.json for all tasks in <repo_root>/tests/<game> plus catalog & QA report.
+
+    When verify_live=True, live 3-mode pytest runs are **incremental by default**: tasks already
+    certified with ``live_pytest_junit`` whose task content SHA-256 has not changed are skipped
+    unless ``full_reset=True`` (or ``force=True``). Outputs are checkpointed after each live task.
+    """
+    game_root = repo_root / "tests" / game
+    if not game_root.exists():
+        raise FileNotFoundError(f"Game directory not found: {game_root}")
+
+    report_dir = (
+        (reports_root / "reports")
+        if (reports_root and (reports_root / "reports").exists())
+        else (reports_root or (repo_root / "reports"))
+    )
+    memory_lookup = _load_memory_lookup(game_root)
+    trace_estimates = _load_trace_setup_estimates(reports_root)
+    existing_qa_map = _load_existing_qa_map(report_dir, game)
+
+    task_dirs = sorted(
+        p.parent for p in game_root.glob("*/session.json") if p.parent.is_dir()
+    )
+    effective_full_reset = bool(full_reset or force)
+    catalog_by_id: dict[str, dict[str, Any]] = {}
+    qa_by_id: dict[str, dict[str, Any]] = {}
+
+    # Pre-seed existing metadata & QA entries so checkpoint writes during live runs preserve all tasks
+    for task_dir in task_dirs:
+        tid = task_dir.name
+        meta_path = task_dir / "metadata.json"
+        if meta_path.exists():
+            try:
+                loaded = json.loads(meta_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    catalog_by_id[tid] = loaded
+            except (json.JSONDecodeError, OSError):
+                pass
+        if tid in existing_qa_map:
+            qa_by_id[tid] = existing_qa_map[tid]
+
+    live_run_summary: dict[str, Any] | None = None
+    if verify_live:
+        live_run_summary = {
+            "mode": "full_reset" if effective_full_reset else "incremental",
+            "ran": 0,
+            "skipped_cached": 0,
+            "certified": 0,
+            "failed": 0,
+            "reasons": {},
+        }
+
+    total_tasks = len(task_dirs)
+    for idx, task_dir in enumerate(task_dirs, start=1):
+        tid = task_dir.name
+        if task_filter and not any(tid == f or tid.startswith(f"{f}_") or f in tid for f in task_filter):
+            continue
+
+        mem_entry, mem_var = memory_lookup.get(tid, (None, None))
+        art_ver = _parse_artifact_verification(reports_root, tid)
+        existing_meta = catalog_by_id.get(tid)
+        current_hash = compute_task_content_hash(task_dir)
+
+        live_ver: dict[str, Any] | None = None
+        if verify_live:
+            run_live, reason = should_run_live_verification(
+                existing_meta,
+                current_hash,
+                full_reset=effective_full_reset,
+            )
+            assert live_run_summary is not None
+            live_run_summary["reasons"][tid] = reason
+            if run_live:
+                if progress_callback:
+                    progress_callback(f"[{idx}/{total_tasks}] {tid}: RUN live 3-mode pytest (reason: {reason})")
+                live_ver = verify_task_live_junit(task_dir, pytest_rootdir=repo_root)
+                live_run_summary["ran"] += 1
+                if live_ver.get("certified"):
+                    live_run_summary["certified"] += 1
+                else:
+                    live_run_summary["failed"] += 1
+                if progress_callback:
+                    status_lbl = "CERTIFIED" if live_ver.get("certified") else "FAILED"
+                    progress_callback(
+                        f"[{idx}/{total_tasks}] {tid}: {status_lbl} "
+                        f"(setup={live_ver.get('setup_seconds_estimate')}s)"
+                    )
+            else:
+                live_run_summary["skipped_cached"] += 1
+                if progress_callback:
+                    progress_callback(f"[{idx}/{total_tasks}] {tid}: SKIP (cached live_pytest_junit)")
+
+        meta = build_task_metadata(
+            task_dir,
+            memory_entry=mem_entry,
+            memory_var=mem_var,
+            trace_setup_seconds=trace_estimates.get(tid),
+            artifact_verification=art_ver,
+            live_verification=live_ver,
+            force=force,
+        )
+        _atomic_write_json(task_dir / "metadata.json", meta)
+        catalog_by_id[tid] = meta
+
+        qa_row: dict[str, Any] = {
+            "task_id": tid,
+            "title": meta["title"],
+            "category": meta["category"],
+            "task_type": meta["task_type"],
+            "difficulty": meta["difficulty"],
+            "estimated_minutes": meta["estimated_minutes"],
+            "setup_seconds_estimate": meta["setup_seconds_estimate"],
+            "services": meta["services"],
+            "provenance": meta["provenance"],
+        }
+        prev_qa_ver = (qa_by_id.get(tid) or {}).get("verification")
+        if live_ver is not None:
+            qa_row["verification"] = live_ver
+        elif (
+            isinstance(prev_qa_ver, dict)
+            and prev_qa_ver.get("source") == "live_pytest_junit"
+            and meta["provenance"].get("verification") == "live_pytest_junit"
+        ):
+            qa_row["verification"] = prev_qa_ver
+        elif art_ver is not None:
+            qa_row["verification"] = art_ver
+        else:
+            qa_row["verification"] = {"source": "default", "certified": None}
+        qa_by_id[tid] = qa_row
+
+        # Incremental checkpoint after each live pytest run so partial runs resume cleanly
+        if live_ver is not None:
+            _write_pack_outputs(
+                game=game,
+                game_root=game_root,
+                report_dir=report_dir,
+                catalog_tasks=[catalog_by_id[d.name] for d in task_dirs if d.name in catalog_by_id],
+                qa_entries=[qa_by_id[d.name] for d in task_dirs if d.name in qa_by_id],
+                write_catalog=write_catalog,
+                live_run_summary=live_run_summary,
+            )
+
+    return _write_pack_outputs(
+        game=game,
+        game_root=game_root,
+        report_dir=report_dir,
+        catalog_tasks=[catalog_by_id[d.name] for d in task_dirs if d.name in catalog_by_id],
+        qa_entries=[qa_by_id[d.name] for d in task_dirs if d.name in qa_by_id],
+        write_catalog=write_catalog,
+        live_run_summary=live_run_summary,
+    )
