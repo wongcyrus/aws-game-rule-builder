@@ -86,7 +86,7 @@ source .venv/bin/activate
 cp .env.example .env
 cp awsTestConfig.example.json awsTestConfig.json
 
-# Offline unit tests in builder repo (95 tests, 83.0%+ executable-line coverage)
+# Offline unit tests in builder repo (102 offline tests)
 .venv/bin/pytest -v
 
 # Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)
@@ -102,10 +102,10 @@ docker run -d --rm --name strands-jaeger \
   -p 16686:16686 -p 4317:4317 -p 4318:4318 \
   jaegertracing/jaeger:latest
 
-# Generate and live-verify new tasks with live OTLP streaming + real-time progress trace
+# Generate and live-verify new tasks with live OTLP streaming + real-time progress trace + $50 cap
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
 OTEL_SERVICE_NAME=aws-game-rule-builder \
-.venv/bin/python workflow.py --iterations 20 --max-retries 3 --stop-file .workflow-stop
+.venv/bin/python workflow.py --iterations 20 --max-retries 3 --max-cost-usd 50 --stop-file .workflow-stop
 
 # Monitor live progress snapshot & streaming trace events
 cat ../aws-game-rule-private/reports/live_progress.json
