@@ -87,7 +87,7 @@ source .venv/bin/activate
 cp .env.example .env
 cp awsTestConfig.example.json awsTestConfig.json
 
-# Offline unit tests in builder repo (111 offline tests)
+# Offline unit tests in builder repo (112 offline tests)
 .venv/bin/pytest -v
 
 # Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)
