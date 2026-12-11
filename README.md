@@ -1,5 +1,7 @@
 # AWS Game Rule Builder
 
+[![THE LEGEND OF AWS Warrior — Hands-On AWS Lab & Auto-Grading Demo](https://img.youtube.com/vi/WotO9UelefM/maxresdefault.jpg)](https://youtu.be/WotO9UelefM)
+
 Multi-agent **pure-Python stateful AWS CloudFormation game rule builder** powered by **AWS Strands (`strands-agents`)**, **Amazon Bedrock**, and **Model Context Protocol (MCP)**, following the stateful grader phase pattern (`setup` → `ready` → `answer` → `check` → `cleanup`).
 
 ## 4-Repository Ecosystem (Security Boundary)
