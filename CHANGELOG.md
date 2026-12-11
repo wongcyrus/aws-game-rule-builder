@@ -2,6 +2,23 @@
 
 All notable changes to the Strands Python AWS Game Rule Builder are documented here.
 
+## [2026-12-11] — Task Independence, Random-Order Safety, CFN-First Cleanup & Offline Botocore Validation
+
+### Added & Hardened
+- **Strict CFN-First `test_06_cleanup.py` Contract (`032414a`, `83a11e5`)**:
+  - Added `_find_pre_stack_cfn_resource_deletions()` AST validation in `agents/aws_task_validator.py` spanning **24 CloudFormation-managed delete APIs** (`_FORBIDDEN_PRE_STACK_CFN_DELETE_OPS`) so pre-stack code only clears non-CFN data contents or active runs (S3 object versions, ECR images, running Step Functions/Glue executions, secret rotation cancellation) and never pre-deletes CFN-owned resources ahead of `delete_task_stacks(json_input)`.
+  - Enforced `delete_task_stacks(json_input)` as primary stack teardown (with `DELETE_FAILED` fallback detach + retry), followed by post-stack cleanup of unmanaged runtime side effects (`/aws/lambda/*` log groups, Secrets Manager `ForceDeleteWithoutRecovery=True`) and idempotent `boto3` resource teardown for empty-setup `create` tasks.
+  - Updated `agents/pytest_runner.py` JUnit/stdout parsing to assert `test_06_cleanup.py` also passes during `SKIP_ANSWER_TESTS=True` runs.
+- **Task Independence & Random-Order Safety (`032414a`)**:
+  - Made `wrong_answer.cfn.yaml` mandatory for generated tasks and required every randomized resource name (and custom CloudWatch metric namespace) in `session.json` to combine `{{random_name()}}` with numeric entropy (`{{random_number(...)}}`).
+  - Added **29 hardcoded CloudFormation physical resource name rules** (`_CFN_TOP_LEVEL_NAME_PROPS`), Python `boto3` resource-name literal checks, cross-task directory/ID reference blocking, `Fn::ImportValue` rejection, and rejection of bogus randomized IAM role/profile session keys (`iam_role_name`, `role_name`, `execution_role_name`, `lambda_role_name`, `instance_profile_name`) in favor of pre-existing `LabRole`/`LabInstanceProfile`.
+  - Added `derive_task_session_seed()` (`AWS_GAME_SESSION_SEED`) and `shuffle_task_directories()` in `agents/pytest_runner.py` for isolated per-task/per-phase seeding and reproducible random-order test runs.
+- **Offline Botocore Exception/Paginator & Pagination/UUID Checks (`032414a`)**:
+  - Added `_validate_botocore_exceptions_and_paginators()` to verify `client.exceptions.<Name>` and `client.get_paginator('<op>')` offline against real `botocore` service models (catching invalid exceptions such as `ssm.exceptions.DocumentDoesNotExistException` before deployment).
+  - Enforced pagination (`get_paginator(...)` or token loops) across **6 AWS list APIs** (`_PAGINATED_LIST_API_METHODS`) and `uuid.uuid4().hex` execution name suffixes in `test_04_challenge.py` to avoid 1-second execution collisions.
+- **Provenance-Tracked Task Metadata & Expanded Offline Suite (`7ad2f4d`, `f8528de`, `cc22456`, `032414a`)**:
+  - Added incremental Account B metadata verification (`agents/task_metadata.py`, `scripts/build_task_metadata.py`) using `load_academy_session_config()`, and expanded the offline unit test suite to **126 passing tests**.
+
 ## [2026-12-10] — Multi-Word Scenario Saturation Fix, Balanced Archetypes & Loop Cost Engineering
 
 ### Fixed
