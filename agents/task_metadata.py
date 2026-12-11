@@ -450,9 +450,26 @@ def verify_task_live_junit(
     timeout_seconds: int = 600,
 ) -> dict[str, Any]:
     """Run live 3-mode pytest --junitxml against Account B and return certified JUnit telemetry."""
-    from agents.config import build_academy_subprocess_env
+    from agents.config import load_academy_session_config
 
-    env_base = build_academy_subprocess_env()
+    academy_cfg = load_academy_session_config()
+    env_base = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "AWS_PROFILE",
+            "AWS_DEFAULT_PROFILE",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
+            "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+        }
+    }
+    env_base.update(academy_cfg.to_env_dict())
+    env_base["PYTHONPATH"] = str(pytest_rootdir) + (
+        os.pathsep + env_base["PYTHONPATH"] if env_base.get("PYTHONPATH") else ""
+    )
     python_bin = sys.executable
 
     def _run_mode(extra_env: dict[str, str], label: str) -> dict[str, Any]:
