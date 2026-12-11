@@ -15,6 +15,25 @@ from typing import Any, Callable
 
 from strands.telemetry.metrics import EventLoopMetrics
 
+try:
+    from strands.types.exceptions import MaxTokensReachedException as _StrandsMaxTokensError
+except Exception:  # pragma: no cover - defensive fallback if Strands path changes
+    _StrandsMaxTokensError = None  # type: ignore[assignment]
+
+
+def _is_max_tokens_reached_error(exc: BaseException) -> bool:
+    """Return True if exc or any chained cause/context is a Strands MaxTokensReachedException."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if _StrandsMaxTokensError is not None and isinstance(cur, _StrandsMaxTokensError):
+            return True
+        if type(cur).__name__ == "MaxTokensReachedException":
+            return True
+        cur = cur.__cause__ or cur.__context__
+    return False
+
 from agents.aws_task_fixer_agent import create_fixer_agent
 from agents.aws_task_generator_agent import create_generator_agent
 from agents.aws_task_idea_agent import TaskIdeasMemory, create_idea_agent
@@ -1004,7 +1023,43 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 end_status = "connectivity_error"
                                 end_reason = str(exc)
                                 break
+                            except ValueError as exc:
+                                logger.warning(
+                                    "Idea generation failed in iteration %d (skipping to next iteration): %s",
+                                    iteration,
+                                    exc,
+                                )
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    6,
+                                )
+                                live_tracer.emit(
+                                    "iteration_failed",
+                                    iteration=iteration,
+                                    phase="idea",
+                                    status="failed",
+                                    reason=str(exc)[:200],
+                                )
+                                continue
                             except Exception as exc:
+                                if _is_max_tokens_reached_error(exc):
+                                    logger.warning(
+                                        "MaxTokensReachedException during idea phase (iteration %d): %s",
+                                        iteration,
+                                        exc,
+                                    )
+                                    cumulative_cost_usd = round(
+                                        cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                        6,
+                                    )
+                                    live_tracer.emit(
+                                        "iteration_failed",
+                                        iteration=iteration,
+                                        phase="idea_max_tokens",
+                                        status="failed",
+                                        reason=str(exc)[:200],
+                                    )
+                                    continue
                                 if not is_transient_bedrock_error(exc):
                                     raise
                                 logger.error(
@@ -1175,6 +1230,32 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 end_reason = str(exc)
                                 break
                             except Exception as exc:
+                                if _is_max_tokens_reached_error(exc):
+                                    logger.warning(
+                                        "MaxTokensReachedException in iteration %d (%s); cleaning up and continuing: %s",
+                                        iteration,
+                                        variation.task_id,
+                                        exc,
+                                    )
+                                    cumulative_cost_usd = round(
+                                        cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                        6,
+                                    )
+                                    _cleanup_new_game_stacks(pre_stacks)
+                                    _cleanup_interrupted_local_artifacts(
+                                        task_dir, task_dir_preexisting=task_dir_preexisting
+                                    )
+                                    idea_memory.remove_concept(concept.concept)
+                                    live_tracer.emit(
+                                        "iteration_failed",
+                                        iteration=iteration,
+                                        task_id=variation.task_id,
+                                        topic=concept.concept,
+                                        phase="max_tokens_reached",
+                                        status="failed",
+                                        reason=str(exc)[:200],
+                                    )
+                                    continue
                                 if not is_transient_bedrock_error(exc):
                                     raise
                                 logger.error(

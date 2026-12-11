@@ -63,15 +63,17 @@ def _terminate_process_group(proc: subprocess.Popen[str]) -> None:
         proc.wait()
 
 
-def _parse_skip_answer_junit(junit_path: Path) -> tuple[bool, bool, bool]:
-    """Return (test_03_skipped, test_05_failed, test_06_failed) from a pytest JUnit XML report."""
+def _parse_skip_answer_junit(junit_path: Path) -> tuple[bool, bool, bool, int]:
+    """Return (test_03_skipped, test_05_failed, test_06_failed, testcase_count) from JUnit XML."""
     tree = ET.parse(junit_path)
     root = tree.getroot()
     test_03_skipped = False
     test_05_failed = False
     test_06_failed = False
+    testcase_count = 0
 
     for testcase in root.iter("testcase"):
+        testcase_count += 1
         context = " ".join(
             filter(
                 None,
@@ -93,47 +95,51 @@ def _parse_skip_answer_junit(junit_path: Path) -> tuple[bool, bool, bool]:
         if "test_06_cleanup" in context and has_failure_or_error:
             test_06_failed = True
 
-    return test_03_skipped, test_05_failed, test_06_failed
+    return test_03_skipped, test_05_failed, test_06_failed, testcase_count
 
 
 def _parse_skip_answer_raw_output(raw_output: str) -> tuple[bool, bool, bool]:
-    """Fallback parser for skip-answer pytest stdout/stderr."""
+    """Fallback parser for skip-answer pytest stdout/stderr (line-scoped; never crosses newlines)."""
     test_03_skipped = bool(
-        re.search(r"test_03_answer\.py::[^\n]*\sSKIPPED\b", raw_output)
-        or re.search(r"SKIPPED\s*\([^)]*answer[^)]*\)", raw_output, re.IGNORECASE)
+        re.search(r"test_03_answer\.py::[^\n]*[ \t]+SKIPPED\b", raw_output)
+        or re.search(r"(?m)^SKIPPED[ \t]+[^\n]*test_03_answer\.py(?:::|\b)", raw_output)
+        or re.search(r"SKIPPED[ \t]*\([^)\n]*answer[^)\n]*\)", raw_output, re.IGNORECASE)
     )
     test_05_failed = bool(
-        re.search(r"FAILED\s+[^\n]*test_0(?:4_challenge|5_check)\.py::", raw_output)
-        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*\sFAILED\b", raw_output)
+        re.search(r"(?m)^FAILED[ \t]+[^\n]*test_0(?:4_challenge|5_check)\.py(?:::|\b)", raw_output)
+        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*[ \t]+FAILED\b", raw_output)
     )
     test_06_failed = bool(
-        re.search(r"(?:FAILED|ERROR)\s+[^\n]*test_06_cleanup\.py::", raw_output)
-        or re.search(r"test_06_cleanup\.py::[^\n]*\s(?:FAILED|ERROR)\b", raw_output)
+        re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_06_cleanup\.py(?:::|\b)", raw_output)
+        or re.search(r"test_06_cleanup\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output)
     )
     return test_03_skipped, test_05_failed, test_06_failed
 
 
 def _detect_skip_answer_outcome(junit_path: Path | None, raw_output: str) -> tuple[bool, bool, bool]:
-    junit_03, junit_05, junit_06_fail = False, False, False
+    """Detect skip-answer outcome; JUnit XML is authoritative when valid and non-empty."""
     if junit_path is not None and junit_path.exists():
         try:
-            junit_03, junit_05, junit_06_fail = _parse_skip_answer_junit(junit_path)
+            junit_03, junit_05, junit_06_fail, count = _parse_skip_answer_junit(junit_path)
+            if count > 0:
+                return junit_03, junit_05, junit_06_fail
         except Exception as exc:
             logger.warning("Failed to parse JUnit XML %s: %s", junit_path, exc)
 
-    raw_03, raw_05, raw_06_fail = _parse_skip_answer_raw_output(raw_output)
-    return junit_03 or raw_03, junit_05 or raw_05, junit_06_fail or raw_06_fail
+    return _parse_skip_answer_raw_output(raw_output)
 
 
-def _parse_wrong_answer_junit(junit_path: Path) -> tuple[bool, bool, bool]:
-    """Return (test_03_passed, test_05_failed, test_06_passed) from JUnit XML."""
+def _parse_wrong_answer_junit(junit_path: Path) -> tuple[bool, bool, bool, int]:
+    """Return (test_03_passed, test_05_failed, test_06_passed, testcase_count) from JUnit XML."""
     tree = ET.parse(junit_path)
     root = tree.getroot()
     test_03_passed = False
     test_05_failed = False
     test_06_passed = False
+    testcase_count = 0
 
     for testcase in root.iter("testcase"):
+        testcase_count += 1
         context = " ".join(
             filter(
                 None,
@@ -156,31 +162,37 @@ def _parse_wrong_answer_junit(junit_path: Path) -> tuple[bool, bool, bool]:
         if "test_06_cleanup" in context and passed_case:
             test_06_passed = True
 
-    return test_03_passed, test_05_failed, test_06_passed
+    return test_03_passed, test_05_failed, test_06_passed, testcase_count
 
 
 def _parse_wrong_answer_raw_output(raw_output: str) -> tuple[bool, bool, bool]:
-    """Fallback parser for wrong-answer pytest stdout/stderr."""
-    test_03_passed = bool(re.search(r"test_03_answer\.py::[^\n]*\sPASSED\b", raw_output))
-    test_05_failed = bool(
-        re.search(r"FAILED\s+[^\n]*test_0(?:4_challenge|5_check)\.py::", raw_output)
-        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*\sFAILED\b", raw_output)
+    """Fallback parser for wrong-answer pytest stdout/stderr (line-scoped; never crosses newlines)."""
+    test_03_passed = bool(
+        re.search(r"test_03_answer\.py::[^\n]*[ \t]+PASSED\b", raw_output)
     )
-    test_06_passed = bool(re.search(r"test_06_cleanup\.py::[^\n]*\sPASSED\b", raw_output))
+    test_05_failed = bool(
+        re.search(r"(?m)^FAILED[ \t]+[^\n]*test_0(?:4_challenge|5_check)\.py(?:::|\b)", raw_output)
+        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*[ \t]+FAILED\b", raw_output)
+    )
+    test_06_passed = bool(
+        re.search(r"test_06_cleanup\.py::[^\n]*[ \t]+PASSED\b", raw_output)
+    )
     return test_03_passed, test_05_failed, test_06_passed
 
 
 def _detect_wrong_answer_outcome(
     junit_path: Path | None, raw_output: str
 ) -> tuple[bool, bool, bool]:
-    j03, j05, j06 = False, False, False
+    """Detect wrong-answer outcome; JUnit XML is authoritative when valid and non-empty."""
     if junit_path is not None and junit_path.exists():
         try:
-            j03, j05, j06 = _parse_wrong_answer_junit(junit_path)
+            j03, j05, j06, count = _parse_wrong_answer_junit(junit_path)
+            if count > 0:
+                return j03, j05, j06
         except Exception as exc:
             logger.warning("Failed to parse JUnit XML %s: %s", junit_path, exc)
-    r03, r05, r06 = _parse_wrong_answer_raw_output(raw_output)
-    return j03 or r03, j05 or r05, j06 or r06
+
+    return _parse_wrong_answer_raw_output(raw_output)
 
 
 def _save_test_output(

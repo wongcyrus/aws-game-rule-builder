@@ -2,9 +2,12 @@ import csv
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import pytest
+
+from agents.aws_task_idea_agent import AwsTaskConcept, TaskIdeasMemory, TaskVariation
 from agents.config import Paths
 from workflow import runner
-from workflow.models import InitialWorkflowState, TestResult, ValidationResult
+from workflow.models import CombinedValidationResult, InitialWorkflowState, TestResult, ValidationResult
 from workflow.preflight import AwsPreflightInfo
 
 
@@ -157,3 +160,138 @@ def test_parse_args_defaults():
     assert cfg.iterations == 20
     assert cfg.max_retries == 3
     assert cfg.pytest_timeout_seconds == 600
+
+
+@pytest.mark.asyncio
+async def test_run_workflow_gracefully_recovers_from_idea_value_error_and_max_tokens(
+    tmp_path: Path, monkeypatch
+):
+    paths = _patch_paths(monkeypatch, tmp_path)
+    paths.game_root.mkdir(parents=True, exist_ok=True)
+    paths.unsuccessful_game_root.mkdir(parents=True, exist_ok=True)
+
+    memory = TaskIdeasMemory(memory_file=paths.game_root / "task_ideas_memory.json")
+    monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: None)
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "load_or_rebuild_memory", lambda: memory)
+    monkeypatch.setattr(runner, "BedrockEmbedder", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(runner, "EmbeddingStore", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(runner, "run_aws_preflight_check", lambda: _preflight())
+    monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
+
+    cleanup_stack_calls: list[set[str]] = []
+    monkeypatch.setattr(
+        runner, "_cleanup_new_game_stacks", lambda pre: cleanup_stack_calls.append(set(pre))
+    )
+
+    class FakeMcpClient:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def list_tools_sync(self):
+            return []
+
+    class FakeDocsCtx:
+        def __enter__(self):
+            return []
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(runner, "create_filesystem_mcp_client", lambda: FakeMcpClient())
+    monkeypatch.setattr(runner, "optional_aws_knowledge_tools", lambda enabled=True: FakeDocsCtx())
+    monkeypatch.setattr(runner, "create_idea_agent", lambda: MagicMock())
+    monkeypatch.setattr(runner, "create_generator_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_fixer_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_reviewer_agent", lambda: MagicMock())
+
+    class MaxTokensReachedException(Exception):
+        pass
+
+    concept_iter2 = AwsTaskConcept(
+        concept="SNS Filter Policy Debug",
+        tags=["sns"],
+        description="Fix filter policy",
+        variations=[
+            TaskVariation(
+                task_id="200_sns_filter_debug",
+                difficulty="BEGINNER",
+                title="SNS Filter Debug",
+                objective="Fix filter",
+                key_skills=["sns"],
+                estimated_time=10,
+                task_type="debug",
+            )
+        ],
+    )
+    concept_iter3 = AwsTaskConcept(
+        concept="SQS Redrive Policy Debug",
+        tags=["sqs"],
+        description="Fix redrive policy",
+        variations=[
+            TaskVariation(
+                task_id="203_sqs_redrive_debug",
+                difficulty="BEGINNER",
+                title="SQS Redrive Debug",
+                objective="Fix redrive",
+                key_skills=["sqs"],
+                estimated_time=10,
+                task_type="debug",
+            )
+        ],
+    )
+
+    idea_calls = {"n": 0}
+
+    async def fake_generate_idea(*args, **kwargs):
+        idea_calls["n"] += 1
+        if idea_calls["n"] == 1:
+            raise ValueError("Idea agent failed to produce a novel AwsTaskConcept after 6 attempts")
+        if idea_calls["n"] == 2:
+            return concept_iter2
+        return concept_iter3
+
+    monkeypatch.setattr(runner, "generate_task_idea", fake_generate_idea)
+
+    task_calls: list[str] = []
+
+    def fake_single_task(state, **kwargs):
+        task_calls.append(state.task_id)
+        tdir = Path(state.task_directory)
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "partial.txt").write_text("partial", encoding="utf-8")
+        if state.task_id == "200_sns_filter_debug":
+            raise MaxTokensReachedException("Hit output token repetition loop")
+        return CombinedValidationResult(
+            validation=ValidationResult(
+                is_valid=True, reason="ok", task_id=state.task_id, task_directory=str(tdir)
+            ),
+            test=TestResult(
+                is_valid=True, reason="ok", task_id=state.task_id, task_directory=str(tdir)
+            ),
+            retry_count=0,
+            max_retries=1,
+            target_topic=state.target_topic,
+            concept_description=state.concept_description,
+            difficulty=state.difficulty,
+            objective=state.objective,
+        )
+
+    monkeypatch.setattr(runner, "run_single_task_workflow", fake_single_task)
+
+    cfg = runner.WorkflowRuntimeConfig(
+        iterations=3, max_retries=1, stop_file=None, max_cost_usd=5.0
+    )
+    await runner.run_workflow(cfg)
+
+    # All 3 iterations ran: iter 1 ValueError skipped, iter 2 MaxTokens cleaned up, iter 3 succeeded
+    assert idea_calls["n"] == 3
+    assert task_calls == ["200_sns_filter_debug", "203_sqs_redrive_debug"]
+    assert len(cleanup_stack_calls) == 1
+    assert not (paths.game_root / "200_sns_filter_debug").exists()
+    assert (paths.game_root / "203_sqs_redrive_debug").exists()
+    assert "SNS Filter Policy Debug" not in memory.generated_ideas
+    assert "SQS Redrive Policy Debug" in memory.generated_ideas
