@@ -389,6 +389,40 @@ def parse_junit_xml(junit_path: Path) -> dict[str, Any]:
     }
 
 
+WAIT_ESTIMATE_KEYS: tuple[str, ...] = (
+    "setup_seconds_estimate",
+    "check_seconds_estimate",
+    "check_fail_seconds_estimate",
+    "cleanup_seconds_estimate",
+)
+
+
+def _to_wait_seconds(raw_seconds: float | None) -> int | None:
+    """Round measured phase seconds to int (minimum 1 when > 0; 0 when == 0; None if unmeasured)."""
+    if raw_seconds is None:
+        return None
+    val = float(raw_seconds)
+    if val <= 0.0:
+        return 0
+    return max(1, int(round(val)))
+
+
+def _phase_duration(
+    cases: dict[str, dict[str, Any]],
+    *aliases: str,
+) -> tuple[float, bool]:
+    """Extract duration_seconds for a phase from a parsed JUnit or phase_timings dict."""
+    for alias in aliases:
+        entry = cases.get(alias)
+        if isinstance(entry, dict):
+            raw = entry.get("duration_seconds")
+            if raw is None:
+                raw = entry.get("duration_s")
+            if raw is not None:
+                return float(raw), True
+    return 0.0, False
+
+
 def _evaluate_3mode_junit(
     answer_junit: dict[str, Any],
     skip_junit: dict[str, Any],
@@ -418,9 +452,44 @@ def _evaluate_3mode_junit(
             and wrg_cases.get("test_cleanup", {}).get("status") == "passed"
         )
 
-    setup_sec = ans_cases.get("test_setup", {}).get("duration_seconds", 0.0)
-    ready_sec = ans_cases.get("test_ready", {}).get("duration_seconds", 0.0)
-    setup_estimate = max(1, int(round(setup_sec + ready_sec)))
+    # 1. setup_seconds_estimate: max(test_01_setup + test_02_ready) across all modes
+    setup_samples: list[float] = []
+    for mode_cases in (ans_cases, skp_cases, wrg_cases):
+        if not mode_cases:
+            continue
+        s_dur, s_ok = _phase_duration(mode_cases, "test_setup", "test_01_setup")
+        r_dur, r_ok = _phase_duration(mode_cases, "test_ready", "test_02_ready")
+        if s_ok or r_ok:
+            setup_samples.append(s_dur + r_dur)
+    setup_estimate = _to_wait_seconds(max(setup_samples)) if setup_samples else 0
+    if setup_samples and setup_estimate == 0:
+        setup_estimate = 1
+
+    # 2. check_seconds_estimate: test_04_challenge + test_05_check from full_answer
+    ans_ch_dur, ans_ch_ok = _phase_duration(ans_cases, "test_challenge", "test_04_challenge")
+    ans_ck_dur, ans_ck_ok = _phase_duration(ans_cases, "test_check", "test_05_check")
+    check_estimate = _to_wait_seconds(ans_ch_dur + ans_ck_dur) if (ans_ch_ok or ans_ck_ok) else 0
+
+    # 3. check_fail_seconds_estimate: max(test_04_challenge + test_05_check) across skip & wrong
+    fail_samples: list[float] = []
+    for mode_cases in (skp_cases, wrg_cases):
+        if not mode_cases:
+            continue
+        ch_dur, ch_ok = _phase_duration(mode_cases, "test_challenge", "test_04_challenge")
+        ck_dur, ck_ok = _phase_duration(mode_cases, "test_check", "test_05_check")
+        if ch_ok or ck_ok:
+            fail_samples.append(ch_dur + ck_dur)
+    check_fail_estimate = _to_wait_seconds(max(fail_samples)) if fail_samples else 0
+
+    # 4. cleanup_seconds_estimate: max(test_06_cleanup) across all modes
+    cleanup_samples: list[float] = []
+    for mode_cases in (ans_cases, skp_cases, wrg_cases):
+        if not mode_cases:
+            continue
+        cl_dur, cl_ok = _phase_duration(mode_cases, "test_cleanup", "test_06_cleanup")
+        if cl_ok:
+            cleanup_samples.append(cl_dur)
+    cleanup_estimate = _to_wait_seconds(max(cleanup_samples)) if cleanup_samples else 0
 
     return {
         "source": "live_pytest_junit",
@@ -433,7 +502,10 @@ def _evaluate_3mode_junit(
             and skip_check_failed
             and (wrong_check_failed is None or wrong_check_failed)
         ),
-        "setup_seconds_estimate": setup_estimate,
+        "setup_seconds_estimate": int(setup_estimate or 0),
+        "check_seconds_estimate": int(check_estimate or 0),
+        "check_fail_seconds_estimate": int(check_fail_estimate or 0),
+        "cleanup_seconds_estimate": int(cleanup_estimate or 0),
         "phase_durations_seconds": {
             name: info["duration_seconds"] for name, info in ans_cases.items()
         },
@@ -441,6 +513,134 @@ def _evaluate_3mode_junit(
         "skip_answer_total_seconds": skip_junit["total_duration_seconds"],
         "wrong_answer_total_seconds": wrong_junit["total_duration_seconds"] if wrong_junit else None,
     }
+
+
+def load_timings_json(timings_path: Path) -> dict[str, dict[str, Any]]:
+    """Load multi-mode live pytest JUnit timings JSON into per-task live_verification dicts."""
+    raw = json.loads(timings_path.read_text(encoding="utf-8"))
+    if isinstance(raw, dict):
+        entries = [
+            {"task_id": k, **v} if isinstance(v, dict) and "task_id" not in v else v
+            for k, v in raw.items()
+            if isinstance(v, dict)
+        ]
+    elif isinstance(raw, list):
+        entries = [e for e in raw if isinstance(e, dict)]
+    else:
+        raise ValueError(f"Unsupported timings JSON structure in {timings_path}")
+
+    verified_at = _now_utc_iso()
+    out: dict[str, dict[str, Any]] = {}
+    for entry in entries:
+        tid = str(entry.get("task_id") or "").strip()
+        if not tid:
+            continue
+        modes = entry.get("modes") if isinstance(entry.get("modes"), dict) else {}
+        summary = (
+            entry.get("player_wait_summary")
+            if isinstance(entry.get("player_wait_summary"), dict)
+            else {}
+        )
+
+        full_m = modes.get("full_answer") if isinstance(modes.get("full_answer"), dict) else {}
+        skip_m = modes.get("skip_answer") if isinstance(modes.get("skip_answer"), dict) else {}
+        wrong_m = modes.get("wrong_answer") if isinstance(modes.get("wrong_answer"), dict) else {}
+
+        full_pt = full_m.get("phase_timings") if isinstance(full_m.get("phase_timings"), dict) else {}
+        skip_pt = skip_m.get("phase_timings") if isinstance(skip_m.get("phase_timings"), dict) else {}
+        wrong_pt = wrong_m.get("phase_timings") if isinstance(wrong_m.get("phase_timings"), dict) else {}
+
+        # 1. setup_seconds_estimate: max(test_01_setup + test_02_ready) across modes
+        setup_samples: list[float] = []
+        for pt in (full_pt, skip_pt, wrong_pt):
+            if not pt:
+                continue
+            s_dur, s_ok = _phase_duration(pt, "test_01_setup", "test_setup")
+            r_dur, r_ok = _phase_duration(pt, "test_02_ready", "test_ready")
+            if s_ok or r_ok:
+                setup_samples.append(s_dur + r_dur)
+        if setup_samples:
+            setup_est = _to_wait_seconds(max(setup_samples))
+        elif summary.get("setup_wait_max_s") is not None:
+            setup_est = _to_wait_seconds(float(summary["setup_wait_max_s"]))
+        else:
+            setup_est = None
+
+        # 2. check_seconds_estimate: test_04_challenge + test_05_check from full_answer
+        f_ch, f_ch_ok = _phase_duration(full_pt, "test_04_challenge", "test_challenge")
+        f_ck, f_ck_ok = _phase_duration(full_pt, "test_05_check", "test_check")
+        if f_ch_ok or f_ck_ok:
+            check_est = _to_wait_seconds(f_ch + f_ck)
+        elif summary.get("check_pass_wait_s") is not None:
+            check_est = _to_wait_seconds(float(summary["check_pass_wait_s"]))
+        else:
+            check_est = None
+
+        # 3. check_fail_seconds_estimate: max(test_04_challenge + test_05_check) across skip & wrong
+        fail_samples: list[float] = []
+        for pt in (skip_pt, wrong_pt):
+            if not pt:
+                continue
+            ch_dur, ch_ok = _phase_duration(pt, "test_04_challenge", "test_challenge")
+            ck_dur, ck_ok = _phase_duration(pt, "test_05_check", "test_check")
+            if ch_ok or ck_ok:
+                fail_samples.append(ch_dur + ck_dur)
+        if fail_samples:
+            check_fail_est = _to_wait_seconds(max(fail_samples))
+        else:
+            fallback_fails = [
+                float(summary[k])
+                for k in ("check_fail_skip_wait_s", "check_fail_wrong_wait_s")
+                if summary.get(k) is not None
+            ]
+            check_fail_est = _to_wait_seconds(max(fallback_fails)) if fallback_fails else None
+
+        # 4. cleanup_seconds_estimate: max(test_06_cleanup) across all modes
+        cleanup_samples: list[float] = []
+        for pt in (full_pt, skip_pt, wrong_pt):
+            if not pt:
+                continue
+            cl_dur, cl_ok = _phase_duration(pt, "test_06_cleanup", "test_cleanup")
+            if cl_ok:
+                cleanup_samples.append(cl_dur)
+        if cleanup_samples:
+            cleanup_est = _to_wait_seconds(max(cleanup_samples))
+        elif summary.get("cleanup_wait_max_s") is not None:
+            cleanup_est = _to_wait_seconds(float(summary["cleanup_wait_max_s"]))
+        else:
+            cleanup_est = None
+
+        ans_passed = bool(full_m.get("verdict_pass")) if full_m else False
+        skip_passed = bool(skip_m.get("verdict_pass")) if skip_m else False
+        wrong_passed = bool(wrong_m.get("verdict_pass")) if wrong_m else None
+        certified = bool(
+            entry.get("all_3_modes_pass")
+            if "all_3_modes_pass" in entry
+            else (ans_passed and skip_passed and (wrong_passed is None or wrong_passed))
+        )
+
+        phase_durations: dict[str, float] = {}
+        for pname, pinfo in full_pt.items():
+            if isinstance(pinfo, dict) and pinfo.get("duration_s") is not None:
+                phase_durations[pname] = round(float(pinfo["duration_s"]), 2)
+
+        out[tid] = {
+            "source": "live_pytest_junit",
+            "verified_at": str(entry.get("verified_at") or verified_at),
+            "answer_passed": ans_passed,
+            "skip_answer_check_failed": skip_passed,
+            "wrong_answer_check_failed": wrong_passed,
+            "certified": certified,
+            "setup_seconds_estimate": setup_est,
+            "check_seconds_estimate": check_est,
+            "check_fail_seconds_estimate": check_fail_est,
+            "cleanup_seconds_estimate": cleanup_est,
+            "phase_durations_seconds": phase_durations,
+            "answer_total_seconds": full_m.get("total_s"),
+            "skip_answer_total_seconds": skip_m.get("total_s"),
+            "wrong_answer_total_seconds": wrong_m.get("total_s") if wrong_m else None,
+        }
+    return out
 
 
 def verify_task_live_junit(
@@ -515,6 +715,7 @@ def build_task_metadata(
     memory_entry: dict[str, Any] | None = None,
     memory_var: dict[str, Any] | None = None,
     trace_setup_seconds: int | None = None,
+    trace_phase_estimates: dict[str, int] | None = None,
     artifact_verification: dict[str, Any] | None = None,
     live_verification: dict[str, Any] | None = None,
     force: bool = False,
@@ -574,15 +775,23 @@ def build_task_metadata(
     else:
         est_minutes, est_src = (10 if task_type == "create" else 15), "default"
 
-    if live_verification and live_verification.get("setup_seconds_estimate") is not None:
-        setup_sec = int(live_verification["setup_seconds_estimate"])
-        setup_src = "live_pytest_junit"
-    elif trace_setup_seconds is not None:
-        setup_sec = int(trace_setup_seconds)
-        setup_src = "trace_log"
-    else:
-        setup_sec = 10 if task_type == "create" else 35
-        setup_src = "default"
+    trace_map = dict(trace_phase_estimates or {})
+    if trace_setup_seconds is not None and "setup_seconds_estimate" not in trace_map:
+        trace_map["setup_seconds_estimate"] = int(trace_setup_seconds)
+
+    def _resolve_wait_field(key: str, default_val: int) -> tuple[int, str]:
+        if live_verification and live_verification.get(key) is not None:
+            return int(live_verification[key]), "live_pytest_junit"
+        if trace_map.get(key) is not None:
+            return int(trace_map[key]), "trace_log"
+        return default_val, "default"
+
+    setup_sec, setup_src = _resolve_wait_field(
+        "setup_seconds_estimate", 10 if task_type == "create" else 35
+    )
+    check_sec, check_src = _resolve_wait_field("check_seconds_estimate", 0)
+    check_fail_sec, check_fail_src = _resolve_wait_field("check_fail_seconds_estimate", 0)
+    cleanup_sec, cleanup_src = _resolve_wait_field("cleanup_seconds_estimate", 0)
 
     raw_skills = (memory_var or {}).get("key_skills")
     if isinstance(raw_skills, list) and raw_skills:
@@ -611,6 +820,9 @@ def build_task_metadata(
         ("difficulty", difficulty, diff_src),
         ("estimated_minutes", est_minutes, est_src),
         ("setup_seconds_estimate", setup_sec, setup_src),
+        ("check_seconds_estimate", check_sec, check_src),
+        ("check_fail_seconds_estimate", check_fail_sec, check_fail_src),
+        ("cleanup_seconds_estimate", cleanup_sec, cleanup_src),
         ("services", services, services_src),
         ("skills", skills, skills_src),
     ]
@@ -732,7 +944,7 @@ def _write_pack_outputs(
     md_lines.extend(
         [
             "",
-            "| Task ID | Title | Category | Type | Difficulty | Est. Min (Source) | Setup Sec (Source) | Services | Verification Source |",
+            "| Task ID | Title | Category | Type | Difficulty | Est. Min | Setup / Check / Fail / Cleanup (Source) | Services | Verification Source |",
             "| --- | --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
     )
@@ -742,7 +954,9 @@ def _write_pack_outputs(
         md_lines.append(
             f"| `{r['task_id']}` | {r['title']} | {r['category']} | `{r['task_type']}` | `{r['difficulty']}` "
             f"| {r['estimated_minutes']}m (`{p.get('estimated_minutes')}`) "
-            f"| {r['setup_seconds_estimate']}s (`{p.get('setup_seconds_estimate')}`) "
+            f"| {r['setup_seconds_estimate']}s / {r.get('check_seconds_estimate', 0)}s / "
+            f"{r.get('check_fail_seconds_estimate', 0)}s / {r.get('cleanup_seconds_estimate', 0)}s "
+            f"(`{p.get('setup_seconds_estimate')}`) "
             f"| `{svcs}` | `{p.get('verification')}` |"
         )
     (report_dir / f"pack_verification_report_{game}.md").write_text(
@@ -758,6 +972,7 @@ def build_pack_metadata(
     game: str,
     reports_root: Path | None = None,
     verify_live: bool = False,
+    timings_json: Path | None = None,
     task_filter: set[str] | None = None,
     force: bool = False,
     full_reset: bool = False,
@@ -769,6 +984,8 @@ def build_pack_metadata(
     When verify_live=True, live 3-mode pytest runs are **incremental by default**: tasks already
     certified with ``live_pytest_junit`` whose task content SHA-256 has not changed are skipped
     unless ``full_reset=True`` (or ``force=True``). Outputs are checkpointed after each live task.
+    When timings_json is provided, verified multi-mode JUnit phase timings are imported directly
+    with provenance ``live_pytest_junit`` without re-running AWS tests.
     """
     game_root = repo_root / "tests" / game
     if not game_root.exists():
@@ -782,6 +999,7 @@ def build_pack_metadata(
     memory_lookup = _load_memory_lookup(game_root)
     trace_estimates = _load_trace_setup_estimates(reports_root)
     existing_qa_map = _load_existing_qa_map(report_dir, game)
+    timings_map = load_timings_json(timings_json) if timings_json is not None else {}
 
     task_dirs = sorted(
         p.parent for p in game_root.glob("*/session.json") if p.parent.is_dir()
@@ -854,6 +1072,8 @@ def build_pack_metadata(
                 live_run_summary["skipped_cached"] += 1
                 if progress_callback:
                     progress_callback(f"[{idx}/{total_tasks}] {tid}: SKIP (cached live_pytest_junit)")
+        elif tid in timings_map:
+            live_ver = timings_map[tid]
 
         meta = build_task_metadata(
             task_dir,
@@ -875,6 +1095,9 @@ def build_pack_metadata(
             "difficulty": meta["difficulty"],
             "estimated_minutes": meta["estimated_minutes"],
             "setup_seconds_estimate": meta["setup_seconds_estimate"],
+            "check_seconds_estimate": meta["check_seconds_estimate"],
+            "check_fail_seconds_estimate": meta["check_fail_seconds_estimate"],
+            "cleanup_seconds_estimate": meta["cleanup_seconds_estimate"],
             "services": meta["services"],
             "provenance": meta["provenance"],
         }

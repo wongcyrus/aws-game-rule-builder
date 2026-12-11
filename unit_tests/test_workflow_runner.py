@@ -295,3 +295,95 @@ async def test_run_workflow_gracefully_recovers_from_idea_value_error_and_max_to
     assert (paths.game_root / "203_sqs_redrive_debug").exists()
     assert "SNS Filter Policy Debug" not in memory.generated_ideas
     assert "SQS Redrive Policy Debug" in memory.generated_ideas
+
+
+def test_run_single_task_workflow_extracts_live_phase_estimates_from_junit(
+    tmp_path: Path, monkeypatch
+):
+    paths = _patch_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
+    monkeypatch.setattr(
+        runner,
+        "validate_task_directory",
+        lambda tid, tdir: ValidationResult(
+            is_valid=True, reason="ok", task_id=tid, task_directory=str(tdir)
+        ),
+    )
+
+    task_dir = paths.game_root / "210_sqs_timings"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    (task_dir / "wrong_answer.cfn.yaml").write_text("Resources: {}\n", encoding="utf-8")
+
+    def fake_pytest(
+        tid,
+        tdir,
+        skip_answer=False,
+        wrong_answer=False,
+        timeout_seconds=600,
+        stop_requested_callback=None,
+    ):
+        if skip_answer:
+            junit = {
+                "total_duration_seconds": 25.0,
+                "cases": {
+                    "test_setup": {"status": "passed", "duration_seconds": 12.2},
+                    "test_ready": {"status": "passed", "duration_seconds": 1.0},
+                    "test_answer": {"status": "skipped", "duration_seconds": 0.0},
+                    "test_check": {"status": "failed", "duration_seconds": 2.4},
+                    "test_cleanup": {"status": "passed", "duration_seconds": 9.4},
+                },
+            }
+        elif wrong_answer:
+            junit = {
+                "total_duration_seconds": 30.0,
+                "cases": {
+                    "test_setup": {"status": "passed", "duration_seconds": 11.0},
+                    "test_ready": {"status": "passed", "duration_seconds": 0.8},
+                    "test_answer": {"status": "passed", "duration_seconds": 5.0},
+                    "test_check": {"status": "failed", "duration_seconds": 3.6},
+                    "test_cleanup": {"status": "passed", "duration_seconds": 9.6},
+                },
+            }
+        else:
+            junit = {
+                "total_duration_seconds": 35.0,
+                "cases": {
+                    "test_setup": {"status": "passed", "duration_seconds": 10.5},
+                    "test_ready": {"status": "passed", "duration_seconds": 1.0},
+                    "test_answer": {"status": "passed", "duration_seconds": 6.0},
+                    "test_challenge": {"status": "passed", "duration_seconds": 2.1},
+                    "test_check": {"status": "passed", "duration_seconds": 3.2},
+                    "test_cleanup": {"status": "passed", "duration_seconds": 12.2},
+                },
+            }
+        return TestResult(
+            is_valid=True,
+            reason="ok",
+            task_id=tid,
+            task_directory=str(tdir),
+            raw_output="ok",
+            junit_summary=junit,
+        )
+
+    monkeypatch.setattr(runner, "run_task_pytest", fake_pytest)
+    state = InitialWorkflowState(
+        target_topic="SQS",
+        concept_description="Queues",
+        difficulty="BEGINNER",
+        objective="Create queue",
+        task_id="210_sqs_timings",
+        task_directory=str(task_dir),
+        max_retries=1,
+    )
+    res = runner.run_single_task_workflow(
+        state,
+        generator_agent=MagicMock(),
+        fixer_agent=MagicMock(),
+        preflight_info=_preflight(),
+    )
+    assert res.should_keep is True
+    assert res.live_verification is not None
+    assert res.live_verification["setup_seconds_estimate"] == 13  # max(11.5, 13.2, 11.8) -> 13
+    assert res.live_verification["check_seconds_estimate"] == 5  # 2.1 + 3.2 = 5.3 -> 5
+    assert res.live_verification["check_fail_seconds_estimate"] == 4  # max(2.4, 3.6) -> 4
+    assert res.live_verification["cleanup_seconds_estimate"] == 12  # max(12.2, 9.4, 9.6) -> 12

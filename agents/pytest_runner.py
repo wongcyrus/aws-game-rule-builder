@@ -241,14 +241,16 @@ def run_task_pytest(
             task_directory=str(task_dir),
         )
 
-    junit_path: Path | None = None
-    if skip_answer or wrong_answer:
-        prefix = f"wrong_answer_{task_id}_" if wrong_answer else f"skip_answer_{task_id}_"
-        tmp_xml = tempfile.NamedTemporaryFile(
-            prefix=prefix, suffix=".xml", delete=False
-        )
-        tmp_xml.close()
-        junit_path = Path(tmp_xml.name)
+    prefix = (
+        f"wrong_answer_{task_id}_"
+        if wrong_answer
+        else (f"skip_answer_{task_id}_" if skip_answer else f"answer_{task_id}_")
+    )
+    tmp_xml = tempfile.NamedTemporaryFile(
+        prefix=prefix, suffix=".xml", delete=False
+    )
+    tmp_xml.close()
+    junit_path: Path | None = Path(tmp_xml.name)
 
     cmd = [
         sys.executable,
@@ -385,12 +387,24 @@ def run_task_pytest(
                 else f"Pytest failed (exit code {proc.returncode})"
             )
 
+        junit_summary = None
+        if junit_path is not None and junit_path.exists() and junit_path.stat().st_size > 0:
+            try:
+                from agents.task_metadata import parse_junit_xml
+
+                parsed_junit = parse_junit_xml(junit_path)
+                if parsed_junit.get("cases"):
+                    junit_summary = parsed_junit
+            except Exception as exc:
+                logger.warning("Failed to parse JUnit summary %s: %s", junit_path, exc)
+
         return TestResult(
             is_valid=passed,
             reason=reason,
             task_id=task_id,
             task_directory=str(task_dir),
             raw_output=output,
+            junit_summary=junit_summary,
         )
     finally:
         if junit_path is not None and junit_path.exists():

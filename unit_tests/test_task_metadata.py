@@ -7,6 +7,7 @@ from agents.task_metadata import (
     build_pack_metadata,
     build_task_metadata,
     infer_category,
+    load_timings_json,
     parse_junit_xml,
     sanitize_text,
 )
@@ -151,6 +152,9 @@ def test_parse_junit_xml_and_3mode_certification(tmp_path: Path):
     assert cert["skip_answer_check_failed"] is True
     assert cert["wrong_answer_check_failed"] is True
     assert cert["setup_seconds_estimate"] == 27
+    assert cert["check_seconds_estimate"] == 2
+    assert cert["check_fail_seconds_estimate"] == 1
+    assert cert["cleanup_seconds_estimate"] == 15
 
 
 def test_sanitize_text_scrubs_account_keys_and_home_paths():
@@ -307,3 +311,134 @@ def test_live_verification_checkpoints_per_task_so_interrupted_run_resumes(tmp_p
     assert cat["live_run"]["skipped_cached"] == 1
     assert cat["live_run"]["ran"] == 1
     assert cat["live_run"]["certified"] == 1
+
+
+def test_per_phase_wait_estimates_with_challenge_and_timings_json_import(tmp_path: Path):
+    task_dir = tmp_path / "tests" / "game01" / "170_eventbridge_debug"
+    _create_sample_task(task_dir)
+
+    # 1. Default unmeasured values: check/check_fail/cleanup default to 0 with provenance='default'
+    meta_default = build_task_metadata(task_dir)
+    assert meta_default["check_seconds_estimate"] == 0
+    assert meta_default["check_fail_seconds_estimate"] == 0
+    assert meta_default["cleanup_seconds_estimate"] == 0
+    assert meta_default["provenance"]["check_seconds_estimate"] == "default"
+    assert meta_default["provenance"]["check_fail_seconds_estimate"] == "default"
+    assert meta_default["provenance"]["cleanup_seconds_estimate"] == "default"
+
+    # 2. _evaluate_3mode_junit sums test_challenge + test_check and takes max across modes
+    ans_j = {
+        "total_duration_seconds": 150.0,
+        "cases": {
+            "test_setup": {"status": "passed", "duration_seconds": 80.1},
+            "test_ready": {"status": "passed", "duration_seconds": 5.2},
+            "test_answer": {"status": "passed", "duration_seconds": 12.0},
+            "test_challenge": {"status": "passed", "duration_seconds": 8.4},
+            "test_check": {"status": "passed", "duration_seconds": 3.9},
+            "test_cleanup": {"status": "passed", "duration_seconds": 40.0},
+        },
+    }
+    skip_j = {
+        "total_duration_seconds": 140.0,
+        "cases": {
+            "test_setup": {"status": "passed", "duration_seconds": 95.3},
+            "test_ready": {"status": "passed", "duration_seconds": 5.1},
+            "test_answer": {"status": "skipped", "duration_seconds": 0.0},
+            "test_challenge": {"status": "passed", "duration_seconds": 7.0},
+            "test_check": {"status": "failed", "duration_seconds": 4.4},
+            "test_cleanup": {"status": "passed", "duration_seconds": 56.6},
+        },
+    }
+    wrong_j = {
+        "total_duration_seconds": 135.0,
+        "cases": {
+            "test_setup": {"status": "passed", "duration_seconds": 88.0},
+            "test_ready": {"status": "passed", "duration_seconds": 3.0},
+            "test_answer": {"status": "passed", "duration_seconds": 10.0},
+            "test_challenge": {"status": "passed", "duration_seconds": 6.0},
+            "test_check": {"status": "failed", "duration_seconds": 4.0},
+            "test_cleanup": {"status": "passed", "duration_seconds": 50.0},
+        },
+    }
+    cert = _evaluate_3mode_junit(ans_j, skip_j, wrong_j)
+    assert cert["setup_seconds_estimate"] == 100  # max(85.3, 100.4, 91.0) -> 100
+    assert cert["check_seconds_estimate"] == 12  # 8.4 + 3.9 = 12.3 -> 12
+    assert cert["check_fail_seconds_estimate"] == 11  # max(11.4, 10.0) -> 11
+    assert cert["cleanup_seconds_estimate"] == 57  # max(40.0, 56.6, 50.0) -> 57
+
+    # 3. load_timings_json + build_pack_metadata(..., timings_json=...) populates metadata.json & catalog.json
+    timings_file = tmp_path / "all_modes_phase_timings.json"
+    timings_file.write_text(
+        json.dumps(
+            [
+                {
+                    "task_id": "170_eventbridge_debug",
+                    "all_3_modes_pass": True,
+                    "modes": {
+                        "full_answer": {
+                            "verdict_pass": True,
+                            "total_s": 169.68,
+                            "phase_timings": {
+                                "test_01_setup": {"duration_s": 0.4, "status": "PASSED"},
+                                "test_02_ready": {"duration_s": 0.0, "status": "PASSED"},
+                                "test_04_challenge": {"duration_s": 8.0, "status": "PASSED"},
+                                "test_05_check": {"duration_s": 4.34, "status": "PASSED"},
+                                "test_06_cleanup": {"duration_s": 56.97, "status": "PASSED"},
+                            },
+                        },
+                        "skip_answer": {
+                            "verdict_pass": True,
+                            "total_s": 100.0,
+                            "phase_timings": {
+                                "test_01_setup": {"duration_s": 0.3, "status": "PASSED"},
+                                "test_02_ready": {"duration_s": 0.0, "status": "PASSED"},
+                                "test_04_challenge": {"duration_s": 7.0, "status": "PASSED"},
+                                "test_05_check": {"duration_s": 4.35, "status": "FAILED"},
+                                "test_06_cleanup": {"duration_s": 51.0, "status": "PASSED"},
+                            },
+                        },
+                        "wrong_answer": {
+                            "verdict_pass": True,
+                            "total_s": 110.0,
+                            "phase_timings": {
+                                "test_01_setup": {"duration_s": 0.35, "status": "PASSED"},
+                                "test_02_ready": {"duration_s": 0.0, "status": "PASSED"},
+                                "test_04_challenge": {"duration_s": 7.42, "status": "PASSED"},
+                                "test_05_check": {"duration_s": 4.0, "status": "FAILED"},
+                                "test_06_cleanup": {"duration_s": 52.0, "status": "PASSED"},
+                            },
+                        },
+                    },
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    loaded = load_timings_json(timings_file)
+    assert loaded["170_eventbridge_debug"]["setup_seconds_estimate"] == 1  # min 1 when > 0 (0.4s -> 1)
+    assert loaded["170_eventbridge_debug"]["check_seconds_estimate"] == 12
+    assert loaded["170_eventbridge_debug"]["check_fail_seconds_estimate"] == 11
+    assert loaded["170_eventbridge_debug"]["cleanup_seconds_estimate"] == 57
+
+    catalog = build_pack_metadata(
+        repo_root=tmp_path, game="game01", timings_json=timings_file
+    )
+    meta = json.loads((task_dir / "metadata.json").read_text(encoding="utf-8"))
+    for key, expected in (
+        ("setup_seconds_estimate", 1),
+        ("check_seconds_estimate", 12),
+        ("check_fail_seconds_estimate", 11),
+        ("cleanup_seconds_estimate", 57),
+    ):
+        assert meta[key] == expected
+        assert meta["provenance"][key] == "live_pytest_junit"
+        assert catalog["tasks"][0][key] == expected
+
+    # Manual override on cleanup_seconds_estimate is preserved on subsequent timings_json import
+    meta["cleanup_seconds_estimate"] = 99
+    meta["provenance"]["cleanup_seconds_estimate"] = "manual"
+    (task_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+    build_pack_metadata(repo_root=tmp_path, game="game01", timings_json=timings_file)
+    meta_after = json.loads((task_dir / "metadata.json").read_text(encoding="utf-8"))
+    assert meta_after["cleanup_seconds_estimate"] == 99
+    assert meta_after["provenance"]["cleanup_seconds_estimate"] == "manual"

@@ -645,8 +645,12 @@ def run_single_task_workflow(
                         reason=review_reason[:200],
                     )
 
+            live_verification: dict[str, Any] | None = None
             if validation.is_valid and (review is None or review.passed):
                 pre_stacks = set(list_active_game_stacks("aws-game-"))
+                answer_junit: dict[str, Any] | None = None
+                skip_junit: dict[str, Any] | None = None
+                wrong_junit: dict[str, Any] | None = None
                 try:
                     if live_tracer is not None:
                         live_tracer.emit("phase_start", task_id=state.task_id, phase="pytest", role="account_b", attempt=attempt_num)
@@ -658,6 +662,7 @@ def run_single_task_workflow(
                             timeout_seconds=pytest_timeout_seconds,
                             stop_requested_callback=stop_cb,
                         )
+                    answer_junit = getattr(test_res, "junit_summary", None)
                     _record_phase(
                         state,
                         phase="pytest",
@@ -690,6 +695,7 @@ def run_single_task_workflow(
                                 timeout_seconds=pytest_timeout_seconds,
                                 stop_requested_callback=stop_cb,
                             )
+                        skip_junit = getattr(skip_res, "junit_summary", None)
                         _record_phase(
                             state,
                             phase="skip_answer",
@@ -727,6 +733,7 @@ def run_single_task_workflow(
                                 timeout_seconds=pytest_timeout_seconds,
                                 stop_requested_callback=stop_cb,
                             )
+                        wrong_junit = getattr(wrong_res, "junit_summary", None)
                         _record_phase(
                             state,
                             phase="wrong_answer",
@@ -748,6 +755,13 @@ def run_single_task_workflow(
                                 reason=wrong_res.reason[:200],
                             )
                         test_res = wrong_res
+
+                    if test_res.is_valid and answer_junit and skip_junit:
+                        from agents.task_metadata import _evaluate_3mode_junit
+
+                        live_verification = _evaluate_3mode_junit(
+                            answer_junit, skip_junit, wrong_junit
+                        )
                 finally:
                     _cleanup_new_game_stacks(pre_stacks)
             elif validation.is_valid and review is not None and not review.passed:
@@ -775,6 +789,7 @@ def run_single_task_workflow(
                 concept_description=state.concept_description,
                 difficulty=state.difficulty,
                 objective=state.objective,
+                live_verification=live_verification,
             )
 
             if combined.should_keep or not combined.should_retry:
@@ -1151,6 +1166,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                             memory_var=variation.model_dump(),
                                             trace_setup_seconds=trace_est,
                                             artifact_verification=art_ver,
+                                            live_verification=result.live_verification,
                                         )
                                         _atomic_write_json(task_dir / "metadata.json", meta)
                                     except Exception as exc:

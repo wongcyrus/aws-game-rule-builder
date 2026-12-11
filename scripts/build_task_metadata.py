@@ -49,6 +49,12 @@ def main() -> int:
         help="Re-run live 3-mode pytest for all selected tasks from scratch, ignoring cached live_pytest_junit results",
     )
     parser.add_argument(
+        "--timings-json",
+        type=Path,
+        default=None,
+        help="Optional path to verified multi-mode timings JSON (e.g. all_modes_phase_timings.json) to populate live_pytest_junit per-phase wait estimates",
+    )
+    parser.add_argument(
         "--tasks",
         default="",
         help="Optional comma-separated task IDs or prefixes to process (default: all tasks)",
@@ -71,6 +77,7 @@ def main() -> int:
         game=args.game,
         reports_root=reports_root,
         verify_live=args.verify_live,
+        timings_json=args.timings_json.resolve() if args.timings_json else None,
         task_filter=task_filter,
         force=args.force,
         full_reset=args.full_reset,

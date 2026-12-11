@@ -1,5 +1,6 @@
 """Data models for AWS CloudFormation task generation workflow."""
 from dataclasses import dataclass
+from typing import Any
 from pydantic import BaseModel, Field
 
 
@@ -20,6 +21,10 @@ class TestResult(BaseModel):
     task_id: str = Field(description="Task ID being tested")
     task_directory: str = Field(description="Task directory path")
     raw_output: str = Field(default="", description="Raw pytest output for debugging")
+    junit_summary: dict[str, Any] | None = Field(
+        default=None,
+        description="Optional parsed JUnit XML phase statuses and durations for metadata estimates",
+    )
 
 
 class WorkflowStopRequested(Exception):
@@ -46,6 +51,7 @@ class CombinedValidationResult:
     concept_description: str = ""
     difficulty: str = ""
     objective: str = ""
+    live_verification: dict[str, Any] | None = None
 
     @property
     def should_keep(self) -> bool:
