@@ -2,9 +2,14 @@
 
 All notable changes to the Strands Python AWS Game Rule Builder are documented here.
 
-## [2026-12-11] — Task Independence, Random-Order Safety, CFN-First Cleanup & Offline Botocore Validation
+## [2026-12-11] — Mandatory Measured Metadata Gate 1, Per-Phase Wait Estimates, JUnit-Authoritative Parsing & CFN-First Cleanup
 
 ### Added & Hardened
+- **Mandatory Measured `metadata.json` Gate 1 (`8c77d38`)**: Added `validate_task_metadata_file(..., require_measured=True)` in `agents/task_metadata.py` and enforced it as a hard runner gate in `workflow/runner.py` so every newly generated task must carry valid `metadata.json` with integer measured wait-time estimates (`setup_seconds_estimate`, `check_seconds_estimate`, `check_fail_seconds_estimate`, `cleanup_seconds_estimate`) and `live_pytest_junit` provenance before acceptance (expanded offline unit tests to **132 passing tests**).
+- **Per-Phase Player Wait-Time Capture & `--timings-json` CLI (`74d9afb`)**: Extended `agents/pytest_runner.py`, `workflow/models.py`, `workflow/runner.py`, `agents/task_metadata.py`, and `scripts/build_task_metadata.py` to capture exact per-phase durations from 3-mode JUnit XML (`setup`, `check`, `check_fail`, `cleanup`), write all 4 estimates into `metadata.json` / `catalog.json`, and support importing measured timings via `--timings-json`.
+- **JUnit-Authoritative Skip/Wrong-Answer Parsing & Per-Iteration Exception Recovery (`da5f142`)**:
+  - Fixed a multiline regex bug in `agents/pytest_runner.py` (`_parse_skip_answer_raw_output`) where `\s+` crossed newlines between `test_05_check.py ... FAILED\n...test_06_cleanup.py ... PASSED`, falsely flagging every passing skip-answer run as a `test_06_cleanup` failure; replaced `\s+` with horizontal `[ \t]+` and made valid JUnit XML authoritative (falling back to raw stdout only when JUnit XML is missing/corrupt).
+  - Added per-iteration recovery in `workflow/runner.py` for Strands `MaxTokensReachedException` and idea novelty `ValueError` so a single failed iteration cleans up partial local files and Account B stacks cleanly instead of crashing multi-iteration runs.
 - **Strict CFN-First `test_06_cleanup.py` Contract (`032414a`, `83a11e5`)**:
   - Added `_find_pre_stack_cfn_resource_deletions()` AST validation in `agents/aws_task_validator.py` spanning **24 CloudFormation-managed delete APIs** (`_FORBIDDEN_PRE_STACK_CFN_DELETE_OPS`) so pre-stack code only clears non-CFN data contents or active runs (S3 object versions, ECR images, running Step Functions/Glue executions, secret rotation cancellation) and never pre-deletes CFN-owned resources ahead of `delete_task_stacks(json_input)`.
   - Enforced `delete_task_stacks(json_input)` as primary stack teardown (with `DELETE_FAILED` fallback detach + retry), followed by post-stack cleanup of unmanaged runtime side effects (`/aws/lambda/*` log groups, Secrets Manager `ForceDeleteWithoutRecovery=True`) and idempotent `boto3` resource teardown for empty-setup `create` tasks.

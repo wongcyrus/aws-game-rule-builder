@@ -40,6 +40,12 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 - **Task Independence, Random-Order Safety & Offline Botocore Model Validation (`agents/aws_task_validator.py`, `agents/pytest_runner.py`)**:
   - Enforces 100% self-contained tasks safe in any execution order: derives isolated per-task/per-phase `AWS_GAME_SESSION_SEED` values (`derive_task_session_seed()`) and supports reproducible random-order execution (`shuffle_task_directories()`); requires both `{{random_name()}}` and numeric entropy (`{{random_number(...)}}`) on randomized physical resource names and custom metric namespaces; blocks cross-task directory/ID references and `Fn::ImportValue`; rejects bogus randomized IAM role/profile session keys (`iam_role_name`, `role_name`, `execution_role_name`, `lambda_role_name`, `instance_profile_name`) in favor of pre-existing `LabRole`/`LabInstanceProfile`.
   - Scans **29 CloudFormation physical resource name properties** (`_CFN_TOP_LEVEL_NAME_PROPS`) plus Python `boto3` resource-name kwargs to block hardcoded names; enforces pagination (`get_paginator(...)` or token loops) across AWS list APIs (`_PAGINATED_LIST_API_METHODS`) and UUID execution suffixes (`uuid.uuid4().hex`) in `test_04_challenge.py`; validates `client.exceptions.<Name>` and `client.get_paginator('<op>')` offline directly against `botocore` service models (catching hallucinated exceptions such as `ssm.exceptions.DocumentDoesNotExistException` before deployment).
+- **Mandatory Measured `metadata.json` Gate 1 & Per-Phase Wait-Time Capture (`agents/task_metadata.py`, `scripts/build_task_metadata.py`, `workflow/runner.py`)**:
+  - Automatically extracts 4 measured player wait-time estimates (`setup_seconds_estimate`, `check_seconds_estimate`, `check_fail_seconds_estimate`, `cleanup_seconds_estimate`) directly from 3-mode JUnit XML reports (`full_answer`, `skip_answer`, `wrong_answer`) and persists them into per-task `metadata.json` + pack `catalog.json` with `live_pytest_junit` provenance (also importable via `scripts/build_task_metadata.py --timings-json`).
+  - `workflow/runner.py` enforces `validate_task_metadata_file(require_measured=True)` (Gate 1) before accepting any generated task, preventing unmeasured or malformed metadata from ever reaching pack upload or gameplay.
+- **JUnit-Authoritative Verification Parsing & Per-Iteration Recovery (`agents/pytest_runner.py`, `workflow/runner.py`)**:
+  - Treats valid JUnit XML as authoritative in `_detect_skip_answer_outcome()` / `_detect_wrong_answer_outcome()` and uses horizontal `[ \t]+` whitespace anchors (never `\s+` across newlines) in raw stdout fallback regexes so multi-line `pytest -v` output never falsely flags `test_06_cleanup.py` as failed.
+  - Catches per-iteration `MaxTokensReachedException` and idea-exhaustion `ValueError` inside `workflow/runner.py`, cleaning up partial local folders and Account B stacks cleanly instead of aborting multi-iteration runs.
 - **Strict CFN-First `test_06_cleanup.py` Contract (`_find_pre_stack_cfn_resource_deletions`)**:
   - Enforces 3-stage cleanup ordering via AST validation across **24 CFN-managed delete operations** (`_FORBIDDEN_PRE_STACK_CFN_DELETE_OPS`): (1) **pre-stack** code may *only* clear non-CFN data contents or active runs (S3 object versions, ECR images, active Step Functions/Glue runs, secret rotation cancellation)—never delete CFN-managed resources before `delete_task_stacks(json_input)`; (2) **primary** `delete_task_stacks(json_input)` owns stack teardown (detaching external student attachments only in an `except` `DELETE_FAILED` fallback + retry); (3) **post-stack** code cleans unmanaged runtime side effects (`/aws/lambda/*` log groups, Secrets Manager `ForceDeleteWithoutRecovery=True`) and, for empty-setup `create` tasks, idempotently deletes all student-created resources via `boto3` ignoring NotFound errors.
 - **Local Static CFN & Full-Task Validation (`@tool validate_cfn_local`, `@tool validate_task_local`)**:
@@ -92,7 +98,7 @@ source .venv/bin/activate
 cp .env.example .env
 cp awsTestConfig.example.json awsTestConfig.json
 
-# Offline unit tests in builder repo (126 offline tests)
+# Offline unit tests in builder repo (132 offline tests)
 .venv/bin/pytest -v
 
 # Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)

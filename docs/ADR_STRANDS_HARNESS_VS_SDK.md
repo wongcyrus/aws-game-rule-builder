@@ -51,4 +51,4 @@ Once all general-purpose agent conveniences are disabled, `createHarness` reduce
 
 - [ARCHITECTURE.md](ARCHITECTURE.md) — Complete dual-account and self-correcting loop architecture
 - [Part 6 — Hardening the Strands JS Question Generator](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART6_STRANDS_LOOP_BUGS_AND_COST_LESSONS.md) — Strands JS per-step cost deltas, single-reader grounding, early-abort retries, and US`$50` guardrail
-- [Part 8 — Loop Engineering, Cost Optimization & Bug Fixes](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART8_LOOP_ENGINEERING_COST_AND_BUGFIXES.md) — Before/after analysis of `$46.99` loop bloat, per-role Bedrock economics, and 11 production bug-fix stories
+- [Part 8 — Loop Engineering, Cost Optimization & Bug Fixes](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART8_LOOP_ENGINEERING_COST_AND_BUGFIXES.md) — Before/after analysis of `$46.99` loop bloat, per-role Bedrock economics, and 13 production bug-fix stories
