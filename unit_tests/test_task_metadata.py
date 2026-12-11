@@ -10,6 +10,7 @@ from agents.task_metadata import (
     load_timings_json,
     parse_junit_xml,
     sanitize_text,
+    validate_task_metadata_file,
 )
 
 
@@ -442,3 +443,194 @@ def test_per_phase_wait_estimates_with_challenge_and_timings_json_import(tmp_pat
     meta_after = json.loads((task_dir / "metadata.json").read_text(encoding="utf-8"))
     assert meta_after["cleanup_seconds_estimate"] == 99
     assert meta_after["provenance"]["cleanup_seconds_estimate"] == "manual"
+
+
+def test_validate_task_metadata_file_checks_schema_types_and_require_measured(tmp_path: Path):
+    task_dir = tmp_path / "210_meta_gate"
+    task_dir.mkdir(parents=True)
+
+    # 1. Missing metadata.json
+    errs_missing = validate_task_metadata_file(task_dir)
+    assert any("missing required metadata.json" in e for e in errs_missing)
+
+    # 2. Non-dict JSON
+    (task_dir / "metadata.json").write_text("[]", encoding="utf-8")
+    errs_list = validate_task_metadata_file(task_dir)
+    assert any("must be a JSON object" in e for e in errs_list)
+
+    # 3. Missing/invalid fields (including bool masquerading as int and negative ints)
+    (task_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "title": "   ",
+                "difficulty": "",
+                "estimated_minutes": True,
+                "setup_seconds_estimate": -1,
+                "check_seconds_estimate": 2.5,
+                "check_fail_seconds_estimate": False,
+                # cleanup_seconds_estimate omitted
+            }
+        ),
+        encoding="utf-8",
+    )
+    errs_bad = validate_task_metadata_file(task_dir)
+    assert any("title" in e for e in errs_bad)
+    assert any("difficulty" in e for e in errs_bad)
+    assert any("estimated_minutes" in e for e in errs_bad)
+    assert any("setup_seconds_estimate" in e for e in errs_bad)
+    assert any("check_seconds_estimate" in e for e in errs_bad)
+    assert any("check_fail_seconds_estimate" in e for e in errs_bad)
+    assert any("cleanup_seconds_estimate" in e for e in errs_bad)
+
+    # 4. Unmeasured 0 values pass require_measured=False, fail require_measured=True
+    (task_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "title": "Sample Task",
+                "difficulty": "beginner",
+                "estimated_minutes": 10,
+                "setup_seconds_estimate": 10,
+                "check_seconds_estimate": 0,
+                "check_fail_seconds_estimate": 0,
+                "cleanup_seconds_estimate": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert validate_task_metadata_file(task_dir, require_measured=False) == []
+    errs_unmeasured = validate_task_metadata_file(task_dir, require_measured=True)
+    assert any("check_seconds_estimate" in e for e in errs_unmeasured)
+    assert any("cleanup_seconds_estimate" in e for e in errs_unmeasured)
+
+    # 5. Fully measured metadata passes require_measured=True
+    (task_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "title": "Sample Task",
+                "difficulty": "beginner",
+                "estimated_minutes": 10,
+                "setup_seconds_estimate": 1,
+                "check_seconds_estimate": 3,
+                "check_fail_seconds_estimate": 0,
+                "cleanup_seconds_estimate": 15,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert validate_task_metadata_file(task_dir, require_measured=True) == []
+
+
+def test_workflow_runner_rejects_task_when_metadata_not_measured_or_write_fails(
+    tmp_path: Path, monkeypatch
+):
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from agents.aws_task_idea_agent import AwsTaskConcept, TaskIdeasMemory, TaskVariation
+    from agents.config import Paths
+    from workflow import runner
+    from workflow.models import CombinedValidationResult, TestResult, ValidationResult
+    from workflow.preflight import AwsPreflightInfo
+
+    paths = Paths(
+        tests_root=tmp_path / "runtime_tests" / "tests",
+        game_name="game01",
+        pytest_rootdir=tmp_path / "runtime_tests",
+        aws_docs_root=tmp_path / "docs",
+        unsuccessful_root=tmp_path / "unsuccessful",
+    )
+    paths.game_root.mkdir(parents=True, exist_ok=True)
+    paths.unsuccessful_game_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(runner, "PATHS", paths)
+
+    memory = TaskIdeasMemory(memory_file=paths.game_root / "task_ideas_memory.json")
+    monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: None)
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "load_or_rebuild_memory", lambda: memory)
+    monkeypatch.setattr(runner, "BedrockEmbedder", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(runner, "EmbeddingStore", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(
+        runner,
+        "run_aws_preflight_check",
+        lambda: AwsPreflightInfo(
+            account_id="111122223333",
+            arn="arn:aws:sts::111122223333:assumed-role/voclabs/student",
+            region="us-east-1",
+            lab_role_arn="arn:aws:iam::111122223333:role/LabRole",
+        ),
+    )
+    monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
+
+    class _FakeCtx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def list_tools_sync(self):
+            return []
+
+    class _FakeDocsCtx:
+        def __enter__(self):
+            return []
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(runner, "create_filesystem_mcp_client", lambda: _FakeCtx())
+    monkeypatch.setattr(runner, "optional_aws_knowledge_tools", lambda enabled=True: _FakeDocsCtx())
+    monkeypatch.setattr(runner, "create_idea_agent", lambda: MagicMock())
+    monkeypatch.setattr(runner, "create_generator_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_fixer_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_reviewer_agent", lambda: MagicMock())
+
+    concept = AwsTaskConcept(
+        concept="Unmeasured SQS Task",
+        tags=["sqs"],
+        description="Task missing live_verification timings",
+        variations=[
+            TaskVariation(
+                task_id="220_unmeasured_sqs",
+                difficulty="BEGINNER",
+                title="Unmeasured SQS Task",
+                objective="Create queue",
+                key_skills=["sqs"],
+                estimated_time=10,
+                task_type="create",
+            )
+        ],
+    )
+
+    async def _fake_idea(*_a, **_kw):
+        return concept
+
+    def _fake_single(state, **_kw):
+        tdir = Path(state.task_directory)
+        tdir.mkdir(parents=True, exist_ok=True)
+        (tdir / "instruction.md").write_text("# Unmeasured SQS Task\n", encoding="utf-8")
+        return CombinedValidationResult(
+            validation=ValidationResult(
+                is_valid=True, reason="ok", task_id=state.task_id, task_directory=str(tdir)
+            ),
+            test=TestResult(
+                is_valid=True, reason="ok", task_id=state.task_id, task_directory=str(tdir)
+            ),
+            retry_count=0,
+            max_retries=1,
+            live_verification=None,  # Missing live JUnit measurements -> check/cleanup stay 0!
+        )
+
+    monkeypatch.setattr(runner, "generate_task_idea", _fake_idea)
+    monkeypatch.setattr(runner, "run_single_task_workflow", _fake_single)
+
+    asyncio.run(
+        runner.run_workflow(
+            runner.WorkflowRuntimeConfig(iterations=1, max_retries=1, stop_file=None)
+        )
+    )
+    assert "Unmeasured SQS Task" not in memory.generated_ideas
+    assert "Unmeasured SQS Task" in memory.failed_ideas
+    assert "Mandatory metadata.json validation failed" in memory.failed_ideas["Unmeasured SQS Task"]["reason"]
+    assert not (paths.game_root / "220_unmeasured_sqs").exists()
+    assert (paths.unsuccessful_game_root / "220_unmeasured_sqs").exists()

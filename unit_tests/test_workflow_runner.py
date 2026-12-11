@@ -278,6 +278,15 @@ async def test_run_workflow_gracefully_recovers_from_idea_value_error_and_max_to
             concept_description=state.concept_description,
             difficulty=state.difficulty,
             objective=state.objective,
+            live_verification={
+                "source": "live_pytest_junit",
+                "verified_at": "2026-12-11T12:00:00Z",
+                "certified": True,
+                "setup_seconds_estimate": 15,
+                "check_seconds_estimate": 4,
+                "check_fail_seconds_estimate": 3,
+                "cleanup_seconds_estimate": 20,
+            },
         )
 
     monkeypatch.setattr(runner, "run_single_task_workflow", fake_single_task)

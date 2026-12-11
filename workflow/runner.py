@@ -1143,16 +1143,16 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     usage_tracker.summary(),
                                 )
                                 if result.should_keep:
-                                    idea_memory.record_success(concept, task_dir=task_dir)
-                                    saved_entry = idea_memory.generated_ideas.get(concept.concept)
-                                    try:
-                                        from agents.task_metadata import (
-                                            _atomic_write_json,
-                                            _load_trace_setup_estimates,
-                                            _parse_artifact_verification,
-                                            build_task_metadata,
-                                        )
+                                    from agents.task_metadata import (
+                                        _atomic_write_json,
+                                        _load_trace_setup_estimates,
+                                        _parse_artifact_verification,
+                                        build_task_metadata,
+                                        validate_task_metadata_file,
+                                    )
 
+                                    meta_errors: list[str] = []
+                                    try:
                                         reports_dir = PATHS.reports_root / "reports"
                                         trace_est = _load_trace_setup_estimates(reports_dir).get(
                                             variation.task_id
@@ -1162,33 +1162,64 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                         )
                                         meta = build_task_metadata(
                                             task_dir,
-                                            memory_entry=saved_entry,
+                                            memory_entry=concept.model_dump(),
                                             memory_var=variation.model_dump(),
                                             trace_setup_seconds=trace_est,
                                             artifact_verification=art_ver,
                                             live_verification=result.live_verification,
                                         )
                                         _atomic_write_json(task_dir / "metadata.json", meta)
+                                        meta_errors = validate_task_metadata_file(
+                                            task_dir, require_measured=True
+                                        )
                                     except Exception as exc:
-                                        logger.warning(
-                                            "Failed to write metadata.json for %s: %s",
+                                        meta_errors = [
+                                            f"Failed to build/write metadata.json for {variation.task_id}: {exc}"
+                                        ]
+
+                                    if meta_errors:
+                                        reason = "Mandatory metadata.json validation failed: " + "; ".join(
+                                            meta_errors
+                                        )
+                                        logger.error(
+                                            "Rejecting task %s due to metadata gate failure: %s",
                                             variation.task_id,
-                                            exc,
+                                            reason,
                                         )
-                                    if saved_entry is not None:
-                                        embedding_store.get_or_compute(
+                                        if task_dir.exists():
+                                            _move_to_unsuccessful(task_dir)
+                                        idea_memory.record_failure(
                                             concept.concept,
-                                            format_concept_for_embedding(saved_entry),
-                                            embedder,
+                                            reason,
+                                            permanent=False,
+                                            concept=concept,
                                         )
-                                    live_tracer.emit(
-                                        "iteration_success",
-                                        iteration=iteration,
-                                        task_id=variation.task_id,
-                                        topic=concept.concept,
-                                        phase="completed",
-                                        status="passed",
-                                    )
+                                        live_tracer.emit(
+                                            "iteration_failed",
+                                            iteration=iteration,
+                                            task_id=variation.task_id,
+                                            topic=concept.concept,
+                                            phase="metadata_validation",
+                                            status="failed",
+                                            reason=reason[:200],
+                                        )
+                                    else:
+                                        idea_memory.record_success(concept, task_dir=task_dir)
+                                        saved_entry = idea_memory.generated_ideas.get(concept.concept)
+                                        if saved_entry is not None:
+                                            embedding_store.get_or_compute(
+                                                concept.concept,
+                                                format_concept_for_embedding(saved_entry),
+                                                embedder,
+                                            )
+                                        live_tracer.emit(
+                                            "iteration_success",
+                                            iteration=iteration,
+                                            task_id=variation.task_id,
+                                            topic=concept.concept,
+                                            phase="completed",
+                                            status="passed",
+                                        )
                                 else:
                                     reason = f"{result.validation.reason} | {result.test.reason}"
                                     is_permanent = any(

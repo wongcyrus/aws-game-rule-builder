@@ -397,6 +397,62 @@ WAIT_ESTIMATE_KEYS: tuple[str, ...] = (
 )
 
 
+def _is_strict_int(value: Any) -> bool:
+    """Return True only for real integers (excluding bool, which subclasses int in Python)."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_task_metadata_file(
+    task_dir: Path | str,
+    *,
+    require_measured: bool = False,
+) -> list[str]:
+    """Validate <task_dir>/metadata.json schema and per-phase player wait-time estimates.
+
+    Returns a list of error strings (empty list means valid).
+    """
+    tdir = Path(task_dir)
+    meta_path = tdir / "metadata.json"
+    if not meta_path.exists():
+        return [f"{tdir.name}: missing required metadata.json"]
+
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError) as exc:
+        return [f"{tdir.name}: invalid metadata.json ({exc})"]
+
+    if not isinstance(data, dict):
+        return [f"{tdir.name}: metadata.json must be a JSON object"]
+
+    errors: list[str] = []
+    title = data.get("title")
+    if not isinstance(title, str) or not title.strip():
+        errors.append(f"{tdir.name}: metadata.json must define non-empty string 'title'")
+
+    difficulty = data.get("difficulty")
+    if not isinstance(difficulty, str) or not difficulty.strip():
+        errors.append(f"{tdir.name}: metadata.json must define non-empty string 'difficulty'")
+
+    est_min = data.get("estimated_minutes")
+    if not _is_strict_int(est_min) or est_min < 1:
+        errors.append(f"{tdir.name}: metadata.json 'estimated_minutes' must be an integer >= 1")
+
+    for key in WAIT_ESTIMATE_KEYS:
+        val = data.get(key)
+        if not _is_strict_int(val) or val < 0:
+            errors.append(f"{tdir.name}: metadata.json '{key}' must be an integer >= 0")
+
+    if require_measured:
+        for key in ("setup_seconds_estimate", "check_seconds_estimate", "cleanup_seconds_estimate"):
+            val = data.get(key)
+            if _is_strict_int(val) and val < 1:
+                errors.append(
+                    f"{tdir.name}: metadata.json '{key}' must be >= 1 when require_measured=True (got {val})"
+                )
+
+    return errors
+
+
 def _to_wait_seconds(raw_seconds: float | None) -> int | None:
     """Round measured phase seconds to int (minimum 1 when > 0; 0 when == 0; None if unmeasured)."""
     if raw_seconds is None:

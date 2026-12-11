@@ -418,6 +418,15 @@ async def test_run_workflow_orchestration_success_failure_and_session_expired(tm
                 test=TestResult(is_valid=True, reason="ok", task_id=state.task_id, task_directory=state.task_directory),
                 retry_count=0,
                 max_retries=1,
+                live_verification={
+                    "source": "live_pytest_junit",
+                    "verified_at": "2026-12-11T12:00:00Z",
+                    "certified": True,
+                    "setup_seconds_estimate": 1,
+                    "check_seconds_estimate": 2,
+                    "check_fail_seconds_estimate": 1,
+                    "cleanup_seconds_estimate": 12,
+                },
             )
         if state.task_id == "020_iam":
             return CombinedValidationResult(
