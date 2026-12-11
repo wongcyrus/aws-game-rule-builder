@@ -155,7 +155,9 @@ _FAIRNESS_WATCHED_FILES = (
     "instruction.md",
     "setup.cfn.yaml",
     "answer.cfn.yaml",
+    "test_04_challenge.py",
     "test_05_check.py",
+    "test_06_cleanup.py",
 )
 _EPHEMERAL_SIG_RE = re.compile(r"(?:aws-game-[a-z0-9-]+|-\d{3,6}|arn:aws:[a-z0-9-]+:[^:\s]+:\d{12}:[^\s]+)")
 
@@ -374,6 +376,8 @@ def classify_failure_stage(
             )
         ):
             return "cfn"
+        if "test_06_cleanup.py" in reason:
+            return "cleanup"
         if "test_05_check.py" in reason:
             return "check_test"
         return "general"
@@ -381,6 +385,11 @@ def classify_failure_stage(
     runtime_text = f"{test_res.reason}\n{test_res.raw_output}"
     if "falsely PASSED on wrong_answer.cfn.yaml" in runtime_text:
         return "check_test"
+    if any(
+        tok in runtime_text
+        for tok in ("test_06_cleanup.py", "DELETE_FAILED", "BucketNotEmpty", "RepositoryNotEmptyException")
+    ):
+        return "cleanup"
     if any(
         tok in runtime_text
         for tok in (
@@ -405,12 +414,19 @@ _STAGE_GUIDANCE = {
     ),
     "cfn": (
         "Focus on `setup.cfn.yaml` / `answer.cfn.yaml`: fix CloudFormation syntax, Academy guardrails, "
-        "unused parameters, portability, or uncreated external ARNs, and run `validate_cfn_local`."
+        "unused parameters, portability, randomized resource names, or uncreated external ARNs, and run `validate_cfn_local`."
     ),
     "check_test": (
         "Focus on `test_05_check.py` (and its alignment with `instruction.md`, `answer.cfn.yaml`, and `wrong_answer.cfn.yaml`): "
         "pass `region_name=json_input['aws_region']`, match `session.json` variables, verify live AWS properties via `boto3`, "
         "ensure it fails when `test_03_answer.py` is skipped, AND fails when `wrong_answer.cfn.yaml` is deployed."
+    ),
+    "cleanup": (
+        "Focus on `test_06_cleanup.py`: pass `region_name=json_input['aws_region']`, swallow NotFound errors idempotently, "
+        "and follow strict CFN-first ordering — pre-stack ONLY non-CFN data contents/active runs (S3 objects/versions, ECR batch_delete_image, "
+        "stop_execution, batch_stop_job_run, cancel_rotate_secret), call `delete_task_stacks(json_input)` first (detaching student-added external "
+        "EFS/EventBridge/APIGW/Kinesis attachments only in an `except` fallback + retry), and post-stack clean `/aws/lambda/*` log groups, "
+        "SecretsManager `ForceDeleteWithoutRecovery=True`, and (for `create` tasks) all student-created resources via `boto3`."
     ),
     "general": "Inspect the failing file(s) and apply minimal targeted fixes via `write_file`.",
 }
@@ -475,8 +491,12 @@ def run_single_task_workflow(
         f"Concept description: {state.concept_description}\n"
         + archetype_guidance
         + "Requirements: task must be portable across any AWS account and region (never hardcode account IDs, "
-        "regions, AZs, literal resource IDs, or IAM role ARNs), and instruction.md must be strictly student-facing "
-        "and tool-agnostic (no CloudFormation requirement or test harness filenames).\n"
+        "regions, AZs, literal resource IDs, or IAM role ARNs), 100% independent under random execution order "
+        "(every AWS physical resource name must use randomized session.json Jinja variables with zero cross-task references), "
+        "have a complete idempotent CFN-first test_06_cleanup.py (pre-stack ONLY non-CFN data contents/active runs like S3 objects/versions and ECR images, "
+        "call delete_task_stacks first, then post-stack clean unmanaged side effects like /aws/lambda/* logs and Secrets Manager ForceDeleteWithoutRecovery=True "
+        "plus all student-created resources via boto3 for create tasks), "
+        "and instruction.md must be strictly student-facing and tool-agnostic (no CloudFormation requirement or test harness filenames).\n"
     )
     if lessons_section:
         gen_prompt += f"\n{lessons_section}\n"

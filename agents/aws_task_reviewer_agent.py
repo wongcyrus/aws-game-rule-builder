@@ -15,7 +15,7 @@ class TaskFairnessReview(BaseModel):
     passed: bool = Field(
         description="True only when instructions, CFN answer, and test_05_check.py are consistent and student-fair."
     )
-    failure_stage: Literal["instruction", "cfn", "check_test", "none"] = Field(
+    failure_stage: Literal["instruction", "cfn", "check_test", "cleanup", "none"] = Field(
         description="Primary failing artifact if passed=false; MUST be 'none' when passed=true."
     )
     issues: list[str] = Field(
@@ -50,7 +50,7 @@ class TaskFairnessReview(BaseModel):
                 raise ValueError("When passed=False, issues must contain at least one defect.")
             if self.failure_stage == "none":
                 raise ValueError(
-                    "When passed=False, failure_stage must identify 'instruction', 'cfn', or 'check_test'."
+                    "When passed=False, failure_stage must identify 'instruction', 'cfn', 'check_test', or 'cleanup'."
                 )
         return self
 
@@ -71,10 +71,21 @@ REVIEWER_INSTRUCTIONS = (
     "via AWS Console or CLI pass `test_05_check.py` (and `test_04_challenge.py` when present) without guessing hidden CFN resource names or CloudFormation-only artifacts? "
     "Also fail (`passed=false`, `failure_stage='instruction'`, `student_solvable_via_console=false`) if a non-CloudFormation task's `instruction.md` tells students to write/deploy a CloudFormation stack/template or declares CFN parameters (`LabRoleArn`, `LabInstanceProfileName`, `Ref:`) instead of stating `LabRole`/`LabInstanceProfile` directly.\n"
     "4. **External ARN hallucinations**: Verify `answer.cfn.yaml` does NOT reference uncreated external ARNs "
-    "(even via `!Sub 'arn:aws:...:NonExistent...'`); required dependencies must be created in `setup.cfn.yaml` or `answer.cfn.yaml`.\n\n"
+    "(even via `!Sub 'arn:aws:...:NonExistent...'`); required dependencies must be created in `setup.cfn.yaml` or `answer.cfn.yaml`.\n"
+    "5. **Task independence & random-order safety**: Verify EVERY AWS physical resource name (and custom `metric_namespace`) in `session.json`, "
+    "CFN templates, and Python tests derives from unique per-task randomized Jinja variables combining `{{random_name()}}` and `{{random_number(...)}}` "
+    "with NO hardcoded shared resource names, NO bogus random `iam_role_name` (must use `LabRole` directly), NO `Fn::ImportValue` / cross-task references, "
+    "paginated account-wide list/describe APIs (`get_rest_apis`, `get_usage_plans`, `list_state_machines`, `describe_file_systems`, `describe_log_groups`), "
+    "UUID-suffixed `start_execution` names, and NO assumptions about prior tasks or execution order.\n"
+    "6. **Complete, idempotent CFN-first cleanup (`test_06_cleanup.py`)**: Verify `test_06_cleanup.py` passes `region_name=json_input['aws_region']` "
+    "to all boto3 clients, swallows NotFound errors idempotently, and follows strict **CFN-first** ordering:\n"
+    "   - **Pre-stack (BEFORE `delete_task_stacks`)**: ONLY clear non-CFN data contents / active runs (S3 objects/versions/multipart uploads, ECR images via `batch_delete_image`, Step Functions `stop_execution`, Glue `batch_stop_job_run`, `cancel_rotate_secret`). Fail (`failure_stage='cleanup'`) if CFN-managed AWS resources (Secrets Manager secrets, EFS mount targets/access points, EventBridge targets/rules, API Gateway usage plans/keys, Kinesis event source mappings) are deleted unconditionally BEFORE `delete_task_stacks`.\n"
+    "   - **Primary**: Let `delete_task_stacks(json_input)` delete CFN-managed stacks first (only detaching student-added external EFS/EventBridge/APIGW/Kinesis attachments inside an `except` fallback + retry).\n"
+    "   - **Post-stack (AFTER `delete_task_stacks`)**: For `create` tasks (empty `setup.cfn.yaml`), delete ALL student-created resources via boto3 (NEVER a `delete_task_stacks`-only stub; pass `SkipFinalSnapshot=True` for RDS). For `modify`/`debug` tasks, clean up CFN-unmanaged runtime side effects (`/aws/lambda/*` log groups via `delete_log_group`, and `delete_secret(..., ForceDeleteWithoutRecovery=True)` *after* `delete_task_stacks`).\n\n"
     "=== OUTPUT RULES ===\n"
-    "- If any blocking unfairness, missing specification, or uncreated external ARN is present: set `passed=false`, "
-    "choose `failure_stage` (`instruction`, `cfn`, or `check_test`), and list exact actionable defects in `issues`.\n"
+    "- If any blocking unfairness, missing specification, uncreated external ARN, independence/randomization violation, "
+    "or incomplete/non-idempotent cleanup is present: set `passed=false`, "
+    "choose `failure_stage` (`instruction`, `cfn`, `check_test`, or `cleanup`), and list exact actionable defects in `issues`.\n"
     "- If aligned and fair: set `passed=true`, `failure_stage='none'`, and keep `issues=[]` (put notes in `summary`)."
 )
 
@@ -114,9 +125,13 @@ def review_task_fairness(
         "instruction.md",
         "setup.cfn.yaml",
         "answer.cfn.yaml",
+        "test_04_challenge.py",
         "test_05_check.py",
+        "test_06_cleanup.py",
     ):
         file_path = task_dir / filename
+        if filename == "test_04_challenge.py" and not file_path.exists():
+            continue
         content = file_path.read_text(encoding="utf-8") if file_path.exists() else "<MISSING>"
         sections.append(f"\n--- FILE: {filename} ---\n{content}")
 

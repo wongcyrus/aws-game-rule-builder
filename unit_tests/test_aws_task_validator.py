@@ -24,7 +24,17 @@ def _create_valid_task(task_dir: Path) -> None:
         encoding="utf-8",
     )
     (task_dir / "test_06_cleanup.py").write_text(
-        "from helper.aws_cfn_helper import delete_task_stacks\n\ndef test_cleanup(json_input):\n    delete_task_stacks(json_input)\n",
+        "import boto3\n"
+        "from botocore.exceptions import ClientError\n"
+        "from helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    delete_task_stacks(json_input)\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        url = sqs.get_queue_url(QueueName=json_input['queue_name'])['QueueUrl']\n"
+        "        sqs.delete_queue(QueueUrl=url)\n"
+        "    except ClientError:\n"
+        "        pass\n",
         encoding="utf-8",
     )
     (task_dir / "instruction.md").write_text("Create an SQS queue named {{queue_name}}.", encoding="utf-8")
@@ -34,7 +44,7 @@ def _create_valid_task(task_dir: Path) -> None:
             {
                 "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
                 "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
-                "queue_name": "{{random_name()}}",
+                "queue_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
             }
         ),
         encoding="utf-8",
@@ -47,7 +57,19 @@ def _create_valid_task(task_dir: Path) -> None:
         "  MyQueue:\n"
         "    Type: AWS::SQS::Queue\n"
         "    Properties:\n"
-        "      QueueName: '{{queue_name}}'\n",
+        "      QueueName: '{{queue_name}}'\n"
+        "      VisibilityTimeout: 60\n",
+        encoding="utf-8",
+    )
+    (task_dir / "wrong_answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Description: Wrong sample SQS stack\n"
+        "Resources:\n"
+        "  MyQueue:\n"
+        "    Type: AWS::SQS::Queue\n"
+        "    Properties:\n"
+        "      QueueName: '{{queue_name}}'\n"
+        "      VisibilityTimeout: 10\n",
         encoding="utf-8",
     )
 
@@ -593,3 +615,669 @@ def test_validate_modify_and_debug_archetypes_with_challenge_phase(tmp_path: Pat
     )
     ok_res = validate_task_directory(task_dir.name, task_dir)
     assert ok_res.is_valid is True, ok_res.reason
+
+
+def test_validate_task_directory_enforces_create_cleanup_and_idempotency(tmp_path: Path):
+    # 1. Create task with delete_task_stacks-only stub must fail
+    t1 = tmp_path / "030_create_stub_cleanup"
+    _create_valid_task(t1)
+    (t1 / "test_06_cleanup.py").write_text(
+        "from helper.aws_cfn_helper import delete_task_stacks\n\ndef test_cleanup(json_input):\n    delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    r1 = validate_task_directory(t1.name, t1)
+    assert r1.is_valid is False
+    assert "create" in r1.reason and "boto3" in r1.reason
+
+    # 2. Create task with no-op pass must fail
+    t2 = tmp_path / "031_noop_cleanup"
+    _create_valid_task(t2)
+    (t2 / "test_06_cleanup.py").write_text("def test_cleanup(json_input):\n    pass\n", encoding="utf-8")
+    r2 = validate_task_directory(t2.name, t2)
+    assert r2.is_valid is False
+    assert "no-op" in r2.reason
+
+    # 3. Missing try/except idempotency or aws_region in boto3 cleanup must fail
+    t3 = tmp_path / "032_non_idempotent_cleanup"
+    _create_valid_task(t3)
+    (t3 / "test_06_cleanup.py").write_text(
+        "import boto3\n"
+        "from helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    delete_task_stacks(json_input)\n"
+        "    sqs = boto3.client('sqs')\n"
+        "    sqs.delete_queue(QueueUrl=json_input['queue_name'])\n",
+        encoding="utf-8",
+    )
+    r3 = validate_task_directory(t3.name, t3)
+    assert r3.is_valid is False
+    assert "aws_region" in r3.reason
+    assert "try/except" in r3.reason
+
+
+def test_validate_task_directory_rejects_cfn_blocking_cleanup_omissions(tmp_path: Path):
+    # 1. Modify task with S3 bucket but no S3 object/version pre-cleanup must fail
+    t_s3 = tmp_path / "040_s3_modify"
+    _create_valid_task(t_s3)
+    (t_s3 / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
+                "answer_mode": "update_setup",
+                "task_type": "modify",
+                "bucket_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t_s3 / "instruction.md").write_text("Update bucket {{bucket_name}}.", encoding="utf-8")
+    (t_s3 / "setup.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  B:\n"
+        "    Type: AWS::S3::Bucket\n"
+        "    Properties:\n"
+        "      BucketName: '{{bucket_name}}'\n",
+        encoding="utf-8",
+    )
+    (t_s3 / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  B:\n"
+        "    Type: AWS::S3::Bucket\n"
+        "    Properties:\n"
+        "      BucketName: '{{bucket_name}}'\n"
+        "      VersioningConfiguration:\n"
+        "        Status: Enabled\n",
+        encoding="utf-8",
+    )
+    (t_s3 / "wrong_answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  B:\n"
+        "    Type: AWS::S3::Bucket\n"
+        "    Properties:\n"
+        "      BucketName: '{{bucket_name}}'\n"
+        "      VersioningConfiguration:\n"
+        "        Status: Suspended\n",
+        encoding="utf-8",
+    )
+    (t_s3 / "test_05_check.py").write_text(
+        "import boto3\ndef test_check(json_input):\n"
+        "    s3 = boto3.client('s3', region_name=json_input['aws_region'])\n"
+        "    assert s3.get_bucket_versioning(Bucket=json_input['bucket_name'])['Status'] == 'Enabled'\n",
+        encoding="utf-8",
+    )
+    (t_s3 / "test_06_cleanup.py").write_text(
+        "from helper.aws_cfn_helper import delete_task_stacks\ndef test_cleanup(json_input):\n    delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    res_s3_bad = validate_task_directory(t_s3.name, t_s3)
+    assert res_s3_bad.is_valid is False
+    assert "empty S3 bucket" in res_s3_bad.reason
+
+    # Adding idempotent S3 object-version pre-cleanup makes it pass
+    (t_s3 / "test_06_cleanup.py").write_text(
+        "import boto3\n"
+        "from botocore.exceptions import ClientError\n"
+        "from helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    s3 = boto3.client('s3', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        resp = s3.list_object_versions(Bucket=json_input['bucket_name'])\n"
+        "        objs = [{'Key': o['Key'], 'VersionId': o['VersionId']} for o in resp.get('Versions', [])]\n"
+        "        if objs:\n"
+        "            s3.delete_objects(Bucket=json_input['bucket_name'], Delete={'Objects': objs})\n"
+        "    except ClientError:\n"
+        "        pass\n"
+        "    delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    res_s3_ok = validate_task_directory(t_s3.name, t_s3)
+    assert res_s3_ok.is_valid is True, res_s3_ok.reason
+
+    # 2. ECR repo without image/force cleanup fails, then passes with force=True
+    t_ecr = tmp_path / "041_ecr_debug"
+    _create_valid_task(t_ecr)
+    (t_ecr / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer",
+                "answer_mode": "update_setup",
+                "task_type": "debug",
+                "repo_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t_ecr / "instruction.md").write_text("Fix ECR repo {{repo_name}}.", encoding="utf-8")
+    (t_ecr / "setup.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::ECR::Repository\n    Properties:\n      RepositoryName: '{{repo_name}}'\n      ImageTagMutability: MUTABLE\n",
+        encoding="utf-8",
+    )
+    (t_ecr / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::ECR::Repository\n    Properties:\n      RepositoryName: '{{repo_name}}'\n      ImageTagMutability: IMMUTABLE\n",
+        encoding="utf-8",
+    )
+    (t_ecr / "test_05_check.py").write_text(
+        "import boto3\ndef test_check(json_input):\n"
+        "    ecr = boto3.client('ecr', region_name=json_input['aws_region'])\n"
+        "    assert ecr.describe_repositories(repositoryNames=[json_input['repo_name']])['repositories'][0]['imageTagMutability'] == 'IMMUTABLE'\n",
+        encoding="utf-8",
+    )
+    (t_ecr / "test_06_cleanup.py").write_text(
+        "from helper.aws_cfn_helper import delete_task_stacks\ndef test_cleanup(json_input):\n    delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    res_ecr_bad = validate_task_directory(t_ecr.name, t_ecr)
+    assert res_ecr_bad.is_valid is False
+    assert "ECR images" in res_ecr_bad.reason
+
+    # 3. Secrets Manager without ForceDeleteWithoutRecovery=True fails
+    t_sec = tmp_path / "042_secrets_create"
+    _create_valid_task(t_sec)
+    (t_sec / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer",
+                "secret_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t_sec / "instruction.md").write_text("Create secret {{secret_name}}.", encoding="utf-8")
+    (t_sec / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  S:\n    Type: AWS::SecretsManager::Secret\n    Properties:\n      Name: '{{secret_name}}'\n",
+        encoding="utf-8",
+    )
+    (t_sec / "test_05_check.py").write_text(
+        "import boto3\ndef test_check(json_input):\n"
+        "    sm = boto3.client('secretsmanager', region_name=json_input['aws_region'])\n"
+        "    assert sm.describe_secret(SecretId=json_input['secret_name'])['Name'] == json_input['secret_name']\n",
+        encoding="utf-8",
+    )
+    (t_sec / "test_06_cleanup.py").write_text(
+        "import boto3\nfrom botocore.exceptions import ClientError\nfrom helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    delete_task_stacks(json_input)\n"
+        "    sm = boto3.client('secretsmanager', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        sm.delete_secret(SecretId=json_input['secret_name'])\n"
+        "    except ClientError:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    res_sec_bad = validate_task_directory(t_sec.name, t_sec)
+    assert res_sec_bad.is_valid is False
+    assert "ForceDeleteWithoutRecovery=True" in res_sec_bad.reason
+
+
+def test_validate_task_directory_enforces_independence_and_randomization(tmp_path: Path):
+    # 1. Hardcoded physical resource name in CFN (non-S3) must fail
+    t1 = tmp_path / "050_hardcoded_queue_cfn"
+    _create_valid_task(t1)
+    (t1 / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  MyQueue:\n"
+        "    Type: AWS::SQS::Queue\n"
+        "    Properties:\n"
+        "      QueueName: fixed-shared-queue\n",
+        encoding="utf-8",
+    )
+    r1 = validate_task_directory(t1.name, t1)
+    assert r1.is_valid is False
+    assert "hardcodes static QueueName 'fixed-shared-queue'" in r1.reason
+
+    # 2. Non-randomized resource name in session.json (e.g., alarm_name) must fail
+    t2 = tmp_path / "051_static_session_key"
+    _create_valid_task(t2)
+    (t2 / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer",
+                "queue_name": "HardcodedQueueName",
+            }
+        ),
+        encoding="utf-8",
+    )
+    r2 = validate_task_directory(t2.name, t2)
+    assert r2.is_valid is False
+    assert "session.json key 'queue_name' hardcodes static value" in r2.reason
+
+    # 3. Cross-task reference or Fn::ImportValue must fail
+    t3 = tmp_path / "052_cross_task_ref"
+    _create_valid_task(t3)
+    (t3 / "test_05_check.py").write_text(
+        "import boto3\n"
+        "# Depends on 101_cloudwatch_alarms_beginner\n"
+        "def test_check(json_input):\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    assert sqs.get_queue_url(QueueName=json_input['queue_name'])['QueueUrl']\n",
+        encoding="utf-8",
+    )
+    r3 = validate_task_directory(t3.name, t3)
+    assert r3.is_valid is False
+    assert "sibling task ID '101_cloudwatch_alarms_beginner'" in r3.reason
+
+    # 4. Hardcoded resource name in Python boto3 call must fail
+    t4 = tmp_path / "053_hardcoded_py_name"
+    _create_valid_task(t4)
+    (t4 / "test_05_check.py").write_text(
+        "import boto3\n"
+        "def test_check(json_input):\n"
+        "    _ = json_input['queue_name']\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    assert sqs.get_queue_url(QueueName='shared-global-queue')['QueueUrl']\n",
+        encoding="utf-8",
+    )
+    r4 = validate_task_directory(t4.name, t4)
+    assert r4.is_valid is False
+    assert "hardcodes literal QueueName='shared-global-queue'" in r4.reason
+
+    # 5. Fn::ImportValue and static Export.Name in CFN must fail
+    t5 = tmp_path / "054_cfn_export_import"
+    _create_valid_task(t5)
+    (t5 / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  MyQueue:\n"
+        "    Type: AWS::SQS::Queue\n"
+        "    Properties:\n"
+        "      QueueName: '{{queue_name}}'\n"
+        "Outputs:\n"
+        "  QOut:\n"
+        "    Value: !Ref MyQueue\n"
+        "    Export:\n"
+        "      Name: GlobalSharedQueueExport\n",
+        encoding="utf-8",
+    )
+    r5 = validate_task_directory(t5.name, t5)
+    assert r5.is_valid is False
+    assert "static Export.Name 'GlobalSharedQueueExport'" in r5.reason
+
+    # 6. answer_mode='update_setup' without task_type in {'modify','debug'} must fail
+    t6 = tmp_path / "055_missing_task_type"
+    _create_valid_task(t6)
+    (t6 / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer",
+                "answer_mode": "update_setup",
+                "queue_name": "aws-game-{{random_name()}}-q",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t6 / "setup.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  MyQueue:\n    Type: AWS::SQS::Queue\n    Properties:\n      QueueName: '{{queue_name}}'\n      VisibilityTimeout: 10\n",
+        encoding="utf-8",
+    )
+    r6 = validate_task_directory(t6.name, t6)
+    assert r6.is_valid is False
+    assert "task_type" in r6.reason
+
+
+def test_validate_task_directory_enforces_systemic_patterns_from_private_audit(tmp_path: Path):
+    # 1. Missing wrong_answer.cfn.yaml must fail
+    t1 = tmp_path / "060_missing_wrong_answer"
+    _create_valid_task(t1)
+    (t1 / "wrong_answer.cfn.yaml").unlink()
+    r1 = validate_task_directory(t1.name, t1)
+    assert r1.is_valid is False
+    assert "wrong_answer.cfn.yaml" in r1.reason
+
+    # 2. Low-entropy random_name() without numeric suffix must fail
+    t2 = tmp_path / "061_low_entropy"
+    _create_valid_task(t2)
+    (t2 / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
+                "queue_name": "aws-game-{{random_name()}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    r2 = validate_task_directory(t2.name, t2)
+    assert r2.is_valid is False
+    assert "numeric entropy" in r2.reason
+
+    # 3. Bogus random iam_role_name in session.json must fail
+    t3 = tmp_path / "062_bogus_iam_role"
+    _create_valid_task(t3)
+    (t3 / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
+                "queue_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+                "iam_role_name": "{{random_name()}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t3 / "instruction.md").write_text("Use {{queue_name}} and {{iam_role_name}}.", encoding="utf-8")
+    r3 = validate_task_directory(t3.name, t3)
+    assert r3.is_valid is False
+    assert "LabRole" in r3.reason
+
+    # 4. Comment-only test_04_challenge.py must fail
+    t4 = tmp_path / "063_comment_only_challenge"
+    _create_valid_task(t4)
+    (t4 / "test_04_challenge.py").write_text("# No challenge needed\n", encoding="utf-8")
+    r4 = validate_task_directory(t4.name, t4)
+    assert r4.is_valid is False
+    assert "defines no test_* function" in r4.reason
+
+    # 5. Timestamp-only start_execution name in test_04_challenge.py must fail
+    t5 = tmp_path / "064_timestamp_exec"
+    _create_valid_task(t5)
+    (t5 / "test_04_challenge.py").write_text(
+        "import time\nimport boto3\n\n"
+        "def test_challenge(json_input):\n"
+        "    sfn = boto3.client('stepfunctions', region_name=json_input['aws_region'])\n"
+        "    sfn.start_execution(stateMachineArn='arn:x', name=f'exec-{int(time.time())}')\n",
+        encoding="utf-8",
+    )
+    r5 = validate_task_directory(t5.name, t5)
+    assert r5.is_valid is False
+    assert "uuid.uuid4().hex" in r5.reason
+
+    # 6. Unpaginated account-wide list API call must fail; paginated call passes
+    t6 = tmp_path / "065_unpaginated_api"
+    _create_valid_task(t6)
+    (t6 / "test_05_check.py").write_text(
+        "import boto3\n\n"
+        "def test_check(json_input):\n"
+        "    apigw = boto3.client('apigateway', region_name=json_input['aws_region'])\n"
+        "    apis = apigw.get_rest_apis()['items']\n"
+        "    assert any(a['name'] == json_input['queue_name'] for a in apis)\n",
+        encoding="utf-8",
+    )
+    r6 = validate_task_directory(t6.name, t6)
+    assert r6.is_valid is False
+    assert "unpaginated account-wide API 'get_rest_apis()'" in r6.reason
+
+    (t6 / "test_05_check.py").write_text(
+        "import boto3\n\n"
+        "def test_check(json_input):\n"
+        "    apigw = boto3.client('apigateway', region_name=json_input['aws_region'])\n"
+        "    apis = [a for p in apigw.get_paginator('get_rest_apis').paginate() for a in p['items']]\n"
+        "    assert any(a['name'] == json_input['queue_name'] for a in apis)\n",
+        encoding="utf-8",
+    )
+    r6_ok = validate_task_directory(t6.name, t6)
+    assert r6_ok.is_valid is True, r6_ok.reason
+
+    # 7. Invalid botocore exception name and unsupported paginator must fail offline
+    t7 = tmp_path / "066_bad_botocore_exc"
+    _create_valid_task(t7)
+    (t7 / "test_05_check.py").write_text(
+        "import boto3\n\n"
+        "def test_check(json_input):\n"
+        "    ssm = boto3.client('ssm', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        assert ssm.describe_document(Name=json_input['queue_name'])\n"
+        "    except ssm.exceptions.DocumentDoesNotExistException:\n"
+        "        assert False\n",
+        encoding="utf-8",
+    )
+    r7 = validate_task_directory(t7.name, t7)
+    assert r7.is_valid is False
+    assert "unknown boto3 exception 'ssm.exceptions.DocumentDoesNotExistException'" in r7.reason
+
+    t8 = tmp_path / "067_bad_paginator"
+    _create_valid_task(t8)
+    (t8 / "test_05_check.py").write_text(
+        "import boto3\n\n"
+        "def test_check(json_input):\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    p = sqs.get_paginator('delete_queue')\n"
+        "    assert p and json_input['queue_name']\n",
+        encoding="utf-8",
+    )
+    r8 = validate_task_directory(t8.name, t8)
+    assert r8.is_valid is False
+    assert "unsupported paginator" in r8.reason
+
+    # 8. Bound-method helper wrapper cleanup (_ignore_not_found(sqs.delete_queue, ...)) passes
+    t9 = tmp_path / "068_wrapper_cleanup"
+    _create_valid_task(t9)
+    (t9 / "test_06_cleanup.py").write_text(
+        "import boto3\n"
+        "from botocore.exceptions import ClientError\n"
+        "from helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def _ignore(fn, *a, **kw):\n"
+        "    try:\n"
+        "        return fn(*a, **kw)\n"
+        "    except ClientError:\n"
+        "        return None\n\n"
+        "def test_cleanup(json_input):\n"
+        "    delete_task_stacks(json_input)\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    resp = _ignore(sqs.get_queue_url, QueueName=json_input['queue_name'])\n"
+        "    if resp:\n"
+        "        _ignore(sqs.delete_queue, QueueUrl=resp['QueueUrl'])\n",
+        encoding="utf-8",
+    )
+    r9 = validate_task_directory(t9.name, t9)
+    assert r9.is_valid is True, r9.reason
+
+    # 9. Lambda task missing CloudWatch delete_log_group cleanup must fail
+    t10 = tmp_path / "069_lambda_log_group_cleanup"
+    _create_valid_task(t10)
+    (t10 / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
+                "lambda_function_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t10 / "instruction.md").write_text("Create Lambda {{lambda_function_name}} using LabRole.", encoding="utf-8")
+    (t10 / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Parameters:\n  LabRoleArn:\n    Type: String\n"
+        "Resources:\n  Fn:\n    Type: AWS::Lambda::Function\n    Properties:\n"
+        "      FunctionName: '{{lambda_function_name}}'\n      Runtime: python3.12\n"
+        "      Handler: index.lambda_handler\n      Role: !Ref LabRoleArn\n"
+        "      Timeout: 30\n      Code:\n        ZipFile: 'def lambda_handler(e, c): return 1'\n",
+        encoding="utf-8",
+    )
+    (t10 / "wrong_answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Parameters:\n  LabRoleArn:\n    Type: String\n"
+        "Resources:\n  Fn:\n    Type: AWS::Lambda::Function\n    Properties:\n"
+        "      FunctionName: '{{lambda_function_name}}'\n      Runtime: python3.12\n"
+        "      Handler: index.lambda_handler\n      Role: !Ref LabRoleArn\n"
+        "      Timeout: 3\n      Code:\n        ZipFile: 'def lambda_handler(e, c): return 0'\n",
+        encoding="utf-8",
+    )
+    (t10 / "test_05_check.py").write_text(
+        "import boto3\ndef test_check(json_input):\n"
+        "    lam = boto3.client('lambda', region_name=json_input['aws_region'])\n"
+        "    assert lam.get_function_configuration(FunctionName=json_input['lambda_function_name'])['Timeout'] == 30\n",
+        encoding="utf-8",
+    )
+    (t10 / "test_06_cleanup.py").write_text(
+        "import boto3\nfrom botocore.exceptions import ClientError\nfrom helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    delete_task_stacks(json_input)\n"
+        "    lam = boto3.client('lambda', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        lam.delete_function(FunctionName=json_input['lambda_function_name'])\n"
+        "    except ClientError:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    r10 = validate_task_directory(t10.name, t10)
+    assert r10.is_valid is False
+    assert "delete_log_group" in r10.reason
+
+
+def test_validate_task_directory_enforces_cfn_first_cleanup_ordering(tmp_path: Path):
+    # 1. Pre-stack deletion of CFN-managed SecretsManager secret (direct) must fail
+    t_sec = tmp_path / "070_prestack_secret"
+    _create_valid_task(t_sec)
+    (t_sec / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
+                "answer_mode": "update_setup",
+                "task_type": "modify",
+                "secret_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t_sec / "instruction.md").write_text("Modify secret {{secret_name}}.", encoding="utf-8")
+    (t_sec / "setup.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  S:\n    Type: AWS::SecretsManager::Secret\n    Properties:\n      Name: '{{secret_name}}'\n      Description: old\n",
+        encoding="utf-8",
+    )
+    (t_sec / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  S:\n    Type: AWS::SecretsManager::Secret\n    Properties:\n      Name: '{{secret_name}}'\n      Description: new\n",
+        encoding="utf-8",
+    )
+    (t_sec / "wrong_answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  S:\n    Type: AWS::SecretsManager::Secret\n    Properties:\n      Name: '{{secret_name}}'\n      Description: wrong\n",
+        encoding="utf-8",
+    )
+    (t_sec / "test_05_check.py").write_text(
+        "import boto3\ndef test_check(json_input):\n"
+        "    sm = boto3.client('secretsmanager', region_name=json_input['aws_region'])\n"
+        "    assert sm.describe_secret(SecretId=json_input['secret_name'])['Description'] == 'new'\n",
+        encoding="utf-8",
+    )
+    (t_sec / "test_06_cleanup.py").write_text(
+        "import boto3\nfrom botocore.exceptions import ClientError\nfrom helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    sm = boto3.client('secretsmanager', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        sm.delete_secret(SecretId=json_input['secret_name'], ForceDeleteWithoutRecovery=True)\n"
+        "    except ClientError:\n"
+        "        pass\n"
+        "    delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    res_bad_sec = validate_task_directory(t_sec.name, t_sec)
+    assert res_bad_sec.is_valid is False
+    assert "CFN-first" in res_bad_sec.reason
+    assert "delete_secret" in res_bad_sec.reason
+
+    # Moving cancel_rotate_secret pre-stack and delete_secret(ForceDeleteWithoutRecovery=True) post-stack passes!
+    (t_sec / "test_06_cleanup.py").write_text(
+        "import boto3\nfrom botocore.exceptions import ClientError\nfrom helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    sm = boto3.client('secretsmanager', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        sm.cancel_rotate_secret(SecretId=json_input['secret_name'])\n"
+        "    except ClientError:\n"
+        "        pass\n"
+        "    delete_task_stacks(json_input)\n"
+        "    try:\n"
+        "        sm.delete_secret(SecretId=json_input['secret_name'], ForceDeleteWithoutRecovery=True)\n"
+        "    except ClientError:\n"
+        "        pass\n",
+        encoding="utf-8",
+    )
+    res_ok_sec = validate_task_directory(t_sec.name, t_sec)
+    assert res_ok_sec.is_valid is True, res_ok_sec.reason
+
+    # 2. Pre-stack helper calling EventBridge remove_targets unconditionally must fail,
+    #    whereas calling it ONLY inside an except fallback + retry of delete_task_stacks passes!
+    t_eb = tmp_path / "071_eventbridge_cfn_first"
+    _create_valid_task(t_eb)
+    (t_eb / "session.json").write_text(
+        json.dumps(
+            {
+                "stack_name": "aws-game-{{random_name()}}-setup-{{random_number(100,999)}}",
+                "answer_stack_name": "aws-game-{{random_name()}}-answer-{{random_number(100,999)}}",
+                "answer_mode": "update_setup",
+                "task_type": "debug",
+                "rule_name": "aws-game-{{random_name()}}-{{random_number(100,999)}}",
+            }
+        ),
+        encoding="utf-8",
+    )
+    (t_eb / "instruction.md").write_text("Fix EventBridge rule {{rule_name}}.", encoding="utf-8")
+    (t_eb / "setup.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::Events::Rule\n    Properties:\n      Name: '{{rule_name}}'\n      ScheduleExpression: 'rate(5 minutes)'\n      State: DISABLED\n",
+        encoding="utf-8",
+    )
+    (t_eb / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::Events::Rule\n    Properties:\n      Name: '{{rule_name}}'\n      ScheduleExpression: 'rate(5 minutes)'\n      State: ENABLED\n",
+        encoding="utf-8",
+    )
+    (t_eb / "wrong_answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::Events::Rule\n    Properties:\n      Name: '{{rule_name}}'\n      ScheduleExpression: 'rate(10 minutes)'\n      State: DISABLED\n",
+        encoding="utf-8",
+    )
+    (t_eb / "test_05_check.py").write_text(
+        "import boto3\ndef test_check(json_input):\n"
+        "    ev = boto3.client('events', region_name=json_input['aws_region'])\n"
+        "    assert ev.describe_rule(Name=json_input['rule_name'])['State'] == 'ENABLED'\n",
+        encoding="utf-8",
+    )
+    # Unconditional helper before delete_task_stacks -> rejected
+    (t_eb / "test_06_cleanup.py").write_text(
+        "import boto3\nfrom botocore.exceptions import ClientError\nfrom helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def _detach_targets(ev, rule_name):\n"
+        "    try:\n"
+        "        targets = ev.list_targets_by_rule(Rule=rule_name).get('Targets', [])\n"
+        "        if targets:\n"
+        "            ev.remove_targets(Rule=rule_name, Ids=[t['Id'] for t in targets], Force=True)\n"
+        "    except ClientError:\n"
+        "        pass\n\n"
+        "def test_cleanup(json_input):\n"
+        "    ev = boto3.client('events', region_name=json_input['aws_region'])\n"
+        "    _detach_targets(ev, json_input['rule_name'])\n"
+        "    delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    res_bad_eb = validate_task_directory(t_eb.name, t_eb)
+    assert res_bad_eb.is_valid is False
+    assert "remove_targets" in res_bad_eb.reason
+    assert "CFN-first" in res_bad_eb.reason
+
+    # Clean CFN-first: delete_task_stacks first, detach ONLY in except fallback + retry -> accepted!
+    (t_eb / "test_06_cleanup.py").write_text(
+        "import boto3\nfrom botocore.exceptions import ClientError\nfrom helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def _detach_targets(ev, rule_name):\n"
+        "    try:\n"
+        "        targets = ev.list_targets_by_rule(Rule=rule_name).get('Targets', [])\n"
+        "        if targets:\n"
+        "            ev.remove_targets(Rule=rule_name, Ids=[t['Id'] for t in targets], Force=True)\n"
+        "    except ClientError:\n"
+        "        pass\n\n"
+        "def test_cleanup(json_input):\n"
+        "    ev = boto3.client('events', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        delete_task_stacks(json_input)\n"
+        "    except AssertionError:\n"
+        "        _detach_targets(ev, json_input['rule_name'])\n"
+        "        delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    res_ok_eb = validate_task_directory(t_eb.name, t_eb)
+    assert res_ok_eb.is_valid is True, res_ok_eb.reason
+
+    # Pure CFN-first (just delete_task_stacks for modify EventBridge without Lambda/S3/ECR/Secrets) also accepted!
+    (t_eb / "test_06_cleanup.py").write_text(
+        "from helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    delete_task_stacks(json_input)\n",
+        encoding="utf-8",
+    )
+    res_pure_cfn = validate_task_directory(t_eb.name, t_eb)
+    assert res_pure_cfn.is_valid is True, res_pure_cfn.reason

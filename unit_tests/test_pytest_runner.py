@@ -146,3 +146,86 @@ def test_run_task_pytest_stop_requested(tmp_path: Path, monkeypatch):
             "001_sqs", task_dir, stop_requested_callback=lambda: True
         )
     pytest_runner._terminate_process_group.assert_called_once_with(proc)
+
+
+def test_derive_task_session_seed_and_shuffle_task_directories_are_isolated_and_reproducible(
+    tmp_path: Path,
+):
+    # Deterministic per (base_seed, task_id, phase) regardless of call order
+    s_a_ans = pytest_runner.derive_task_session_seed("101_cw", phase="answer", base_seed="seed42")
+    s_a_skip = pytest_runner.derive_task_session_seed("101_cw", phase="skip_answer", base_seed="seed42")
+    s_a_wrong = pytest_runner.derive_task_session_seed("101_cw", phase="wrong_answer", base_seed="seed42")
+    s_b_ans = pytest_runner.derive_task_session_seed("128_sqs", phase="answer", base_seed="seed42")
+
+    assert len({s_a_ans, s_a_skip, s_a_wrong, s_b_ans}) == 4
+    assert (
+        pytest_runner.derive_task_session_seed("101_cw", phase="answer", base_seed="seed42")
+        == s_a_ans
+    )
+
+    # Fresh unseeded invocations produce distinct cooldown-safe seeds
+    u1 = pytest_runner.derive_task_session_seed("128_sqs", phase="answer")
+    u2 = pytest_runner.derive_task_session_seed("128_sqs", phase="answer")
+    assert u1 != u2
+
+    dirs = [tmp_path / f"{i:03d}_task" for i in range(1, 10)]
+    shuf1 = pytest_runner.shuffle_task_directories(dirs, seed=12345)
+    shuf2 = pytest_runner.shuffle_task_directories(list(reversed(dirs)), seed=12345)
+    shuf3 = pytest_runner.shuffle_task_directories(dirs, seed=99999)
+    assert shuf1 == shuf2
+    assert shuf1 != shuf3
+    assert set(shuf1) == set(dirs)
+
+
+def test_run_task_pytest_isolates_session_env_and_detects_skip_answer_cleanup_failure(
+    tmp_path: Path, monkeypatch
+):
+    task_dir = tmp_path / "128_sqs_beginner"
+    task_dir.mkdir()
+    monkeypatch.setenv("AWS_GAME_SESSION_JSON", "/tmp/stale-override.json")
+    captured = {}
+
+    def fake_popen(cmd, stdout, stderr, text, env, cwd, start_new_session):
+        captured["cmd"] = cmd
+        captured["env"] = env
+        junit_arg = [a for a in cmd if a.startswith("--junitxml=")][0]
+        junit_path = Path(junit_arg.split("=", 1)[1])
+        junit_path.write_text(
+            '<testsuite tests="3">'
+            '<testcase classname="test_03_answer" name="test_answer"><skipped message="skip"/></testcase>'
+            '<testcase classname="test_05_check" name="test_check"><failure message="missing"/></testcase>'
+            '<testcase classname="test_06_cleanup" name="test_cleanup"><failure message="NotFoundError"/></testcase>'
+            "</testsuite>",
+            encoding="utf-8",
+        )
+
+        class FakeProc:
+            pid = 456
+            returncode = 1
+
+            def poll(self):
+                return 1
+
+            def communicate(self):
+                return (
+                    "SKIPPED test_03_answer.py\nFAILED test_05_check.py\nFAILED test_06_cleanup.py",
+                    None,
+                )
+
+        return FakeProc()
+
+    monkeypatch.setattr(pytest_runner.subprocess, "Popen", fake_popen)
+    res = pytest_runner.run_task_pytest(
+        "128_sqs_beginner",
+        task_dir,
+        skip_answer=True,
+        session_seed="run-1",
+        task_random_seed=77,
+    )
+    assert "AWS_GAME_SESSION_JSON" not in captured["env"]
+    assert captured["env"]["AWS_GAME_SESSION_SEED"] == pytest_runner.derive_task_session_seed(
+        "128_sqs_beginner", phase="skip_answer", base_seed="run-1"
+    )
+    assert "--task-random-seed=77" in captured["cmd"]
+    assert res.is_valid is False
+    assert "test_06_cleanup.py failed during skip-answer" in res.reason

@@ -5,6 +5,8 @@ import re
 from pathlib import Path
 from typing import Any
 
+import botocore
+import botocore.session
 import cfnlint
 import cfnlint.decode.cfn_yaml
 from jinja2 import Environment, Template, TemplateSyntaxError
@@ -42,6 +44,207 @@ _HARDCODED_AWS_ID_RE = re.compile(
 )
 _HARDCODED_IAM_ROLE_ARN_RE = re.compile(r"arn:aws[a-z-]*:iam::[^\"'\s]*:role/", re.IGNORECASE)
 _AWS_REGION_INPUT_RE = re.compile(r"""json_input\[['"]aws_region['"]\]""")
+_CROSS_TASK_DIR_RE = re.compile(r"(?:\.\./|tests/game\d+/)")
+_TASK_ID_TOKEN_RE = re.compile(r"\b(\d{3}_[a-z][a-z0-9_]{3,})\b")
+_CFN_IMPORT_VALUE_RE = re.compile(r"(?:!ImportValue\b|Fn::ImportValue\b)")
+
+# Top-level AWS CFN resource types whose physical name property must derive from
+# randomized Jinja {{variables}} (or CFN intrinsics) rather than hardcoded strings.
+_CFN_TOP_LEVEL_NAME_PROPS: dict[str, tuple[str, ...]] = {
+    "AWS::S3::Bucket": ("BucketName",),
+    "AWS::SQS::Queue": ("QueueName",),
+    "AWS::SNS::Topic": ("TopicName",),
+    "AWS::DynamoDB::Table": ("TableName",),
+    "AWS::Lambda::Function": ("FunctionName",),
+    "AWS::StepFunctions::StateMachine": ("StateMachineName",),
+    "AWS::CloudWatch::Alarm": ("AlarmName",),
+    "AWS::ECR::Repository": ("RepositoryName",),
+    "AWS::RDS::DBInstance": ("DBInstanceIdentifier",),
+    "AWS::RDS::DBCluster": ("DBClusterIdentifier",),
+    "AWS::RDS::DBParameterGroup": ("DBParameterGroupName",),
+    "AWS::RDS::DBSubnetGroup": ("DBSubnetGroupName",),
+    "AWS::Kinesis::Stream": ("Name",),
+    "AWS::Events::Rule": ("Name",),
+    "AWS::SecretsManager::Secret": ("Name",),
+    "AWS::SSM::Parameter": ("Name",),
+    "AWS::SSM::Document": ("Name",),
+    "AWS::Logs::LogGroup": ("LogGroupName",),
+    "AWS::ApiGateway::RestApi": ("Name",),
+    "AWS::ApiGateway::ApiKey": ("Name",),
+    "AWS::ApiGateway::UsagePlan": ("UsagePlanName",),
+    "AWS::ApiGateway::RequestValidator": ("Name",),
+    "AWS::Glue::Job": ("Name",),
+    "AWS::Glue::Crawler": ("Name",),
+    "AWS::EC2::LaunchTemplate": ("LaunchTemplateName",),
+    "AWS::AutoScaling::AutoScalingGroup": ("AutoScalingGroupName",),
+    "AWS::EC2::SecurityGroup": ("GroupName",),
+    "AWS::ECS::Cluster": ("ClusterName",),
+    "AWS::ECS::Service": ("ServiceName",),
+}
+
+# session.json keys (normalized to lowercase snake_case) representing top-level AWS
+# physical resource identifiers that MUST contain Jinja randomization ({{...}}).
+_RANDOMIZED_SESSION_KEY_SUFFIXES: tuple[str, ...] = (
+    "stack_name",
+    "bucket_name",
+    "queue_name",
+    "dlq_name",
+    "topic_name",
+    "table_name",
+    "function_name",
+    "lambda_name",
+    "alarm_name",
+    "secret_name",
+    "repo_name",
+    "repository_name",
+    "stream_name",
+    "state_machine_name",
+    "rule_name",
+    "api_name",
+    "usage_plan_name",
+    "api_key_name",
+    "db_instance_identifier",
+    "db_identifier",
+    "db_cluster_identifier",
+    "parameter_group_name",
+    "subnet_group_name",
+    "log_group_name",
+    "ssm_parameter_name",
+    "parameter_name",
+    "document_name",
+    "crawler_name",
+    "job_name",
+    "database_name",
+    "filesystem_name",
+    "efs_name",
+    "cluster_name",
+    "launch_template_name",
+    "asg_name",
+    "auto_scaling_group_name",
+    "security_group_name",
+    "domain_name",
+)
+
+# Boto3 call keyword arguments identifying top-level AWS physical resources that
+# must come from json_input[...] rather than hardcoded string literals in tests.
+_BOTO3_RESOURCE_NAME_KWARGS: frozenset[str] = frozenset(
+    {
+        "Bucket",
+        "QueueName",
+        "TopicName",
+        "TableName",
+        "FunctionName",
+        "RepositoryName",
+        "StreamName",
+        "SecretId",
+        "DBInstanceIdentifier",
+        "DBClusterIdentifier",
+        "DBParameterGroupName",
+        "AlarmNames",
+        "Rule",
+        "logGroupName",
+        "JobName",
+        "CrawlerName",
+        "LaunchTemplateName",
+        "AutoScalingGroupName",
+        "StackName",
+    }
+)
+
+_CLEANUP_METHOD_PREFIXES: tuple[str, ...] = (
+    "delete_",
+    "terminate_",
+    "remove_",
+    "deregister_",
+    "purge_",
+    "batch_delete_",
+    "batch_stop_",
+    "disassociate_",
+    "detach_",
+    "disable_",
+    "revoke_",
+    "update_usage_plan",
+    "stop_",
+    "cancel_",
+    "put_bucket_versioning",
+)
+
+# CFN-managed AWS resource deletion operations that MUST NOT be called
+# unconditionally BEFORE delete_task_stacks(json_input) under CFN-first cleanup.
+# Non-CFN data-content / active-run pre-clean ops (delete_objects, delete_object,
+# abort_multipart_upload, batch_delete_image, stop_execution, batch_stop_job_run,
+# cancel_rotate_secret, put_bucket_logging) are intentionally excluded and allowed pre-stack.
+_FORBIDDEN_PRE_STACK_CFN_DELETE_OPS: frozenset[str] = frozenset(
+    {
+        "delete_secret",
+        "delete_mount_target",
+        "delete_access_point",
+        "delete_file_system",
+        "remove_targets",
+        "delete_rule",
+        "delete_usage_plan_key",
+        "update_usage_plan",
+        "delete_usage_plan",
+        "delete_api_key",
+        "delete_rest_api",
+        "delete_event_source_mapping",
+        "delete_repository",
+        "delete_bucket",
+        "delete_function",
+        "delete_queue",
+        "delete_topic",
+        "delete_table",
+        "delete_stream",
+        "delete_state_machine",
+        "delete_db_instance",
+        "delete_db_parameter_group",
+        "delete_parameter",
+        "delete_document",
+    }
+)
+
+# High-cardinality account-wide AWS list/describe APIs that must paginate in tests
+# so multi-task / random-order runs never miss resources past page 1.
+_PAGINATED_LIST_API_METHODS: frozenset[str] = frozenset(
+    {
+        "get_rest_apis",
+        "get_usage_plans",
+        "list_state_machines",
+        "describe_file_systems",
+        "describe_log_groups",
+        "list_functions",
+    }
+)
+_PAGINATION_GUARD_TOKENS: tuple[str, ...] = (
+    "get_paginator",
+    "nextToken",
+    "NextToken",
+    "position",
+    "Marker",
+    "NextMarker",
+)
+
+# Forbidden IAM role / instance profile session keys: AWS Academy requires using
+# pre-existing LabRole / LabInstanceProfile rather than inventing random role names.
+_FORBIDDEN_RANDOM_IAM_KEYS: frozenset[str] = frozenset(
+    {
+        "iam_role_name",
+        "role_name",
+        "execution_role_name",
+        "lambda_role_name",
+        "instance_profile_name",
+    }
+)
+
+_BOTOCORE_SESSION: botocore.session.Session | None = None
+
+
+def _get_botocore_session() -> botocore.session.Session:
+    global _BOTOCORE_SESSION
+    if _BOTOCORE_SESSION is None:
+        _BOTOCORE_SESSION = botocore.session.get_session()
+    return _BOTOCORE_SESSION
+
 _BUILTIN_SESSION_KEYS = frozenset(
     {
         "stack_name",
@@ -254,38 +457,756 @@ def _find_unused_cfn_parameters(parsed: dict[str, Any]) -> list[str]:
     return errors
 
 
-def _check_static_s3_bucket_names(
+def _camel_to_snake(name: str) -> str:
+    """Normalize CamelCase or mixed keys to lowercase snake_case for suffix matching."""
+    step1 = re.sub(r"(.)([A-Z][a-z]+)", r"\1_\2", name)
+    return re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", step1).lower()
+
+
+def _validate_no_cross_task_references(
+    path: Path, raw_text: str, current_task_id: str
+) -> list[str]:
+    """Reject cross-task paths, sibling task IDs, or parent-directory references."""
+    errors: list[str] = []
+    dir_match = _CROSS_TASK_DIR_RE.search(raw_text)
+    if dir_match:
+        errors.append(
+            f"{path.name} contains cross-task path reference '{dir_match.group(0)}'; "
+            "tasks must be completely self-contained and independent"
+        )
+    for m in _TASK_ID_TOKEN_RE.finditer(raw_text):
+        found_id = m.group(1)
+        if found_id != current_task_id:
+            errors.append(
+                f"{path.name} references sibling task ID '{found_id}' (current task '{current_task_id}'); "
+                "tasks must not depend on or reference other tasks"
+            )
+            break
+    return errors
+
+
+def _has_numeric_or_unique_entropy(template_str: str) -> bool:
+    """Return True if a randomized session.json value includes numeric/uuid entropy alongside or beyond random_name()."""
+    if "{{" not in template_str:
+        return False
+    lowered = template_str.lower()
+    if "random_name" in lowered:
+        return any(
+            tok in lowered
+            for tok in ("random_number", "uuid", "hex", "random_int", "student_id")
+        )
+    return True
+
+
+def _validate_session_randomization(
+    session_data: dict[str, Any], cfn_name_var_refs: set[str]
+) -> list[str]:
+    """Ensure stack names and top-level AWS resource names in session.json use Jinja randomization."""
+    errors: list[str] = []
+    for key, val in session_data.items():
+        if not isinstance(val, str):
+            continue
+        if key in {"answer_mode", "task_type"}:
+            continue
+        lower_key = key.lower()
+        snake_key = _camel_to_snake(key)
+
+        if snake_key in _FORBIDDEN_RANDOM_IAM_KEYS or (
+            ("iam_role" in snake_key or "instance_profile" in snake_key)
+            and "{{" in val
+        ):
+            errors.append(
+                f"session.json key '{key}' must not invent a randomized IAM role/instance profile name; "
+                "AWS Academy requires using pre-existing LabRole / LabInstanceProfile directly"
+            )
+            continue
+
+        if snake_key == "metric_namespace" and not val.startswith("AWS/") and "{{" not in val:
+            errors.append(
+                f"session.json key '{key}' hardcodes shared custom CloudWatch namespace '{val}'; "
+                "include Jinja randomization ({{random_name()}}-{{random_number(100,999)}}) for task independence"
+            )
+            continue
+
+        if "bucket" in lower_key:
+            if "{{" not in val:
+                errors.append(
+                    f"session.json key '{key}' must use Jinja randomization ({{{{random_name()}}}}/{{{{random_number(...)}}}}) for globally unique S3 bucket names"
+                )
+            elif not _has_numeric_or_unique_entropy(val):
+                errors.append(
+                    f"session.json key '{key}' uses random_name() without numeric entropy; "
+                    "add {{random_number(100,999)}} to prevent birthday collisions across random-order runs"
+                )
+            continue
+
+        needs_random = (
+            key in cfn_name_var_refs
+            or any(
+                snake_key == suffix or snake_key.endswith(f"_{suffix}")
+                for suffix in _RANDOMIZED_SESSION_KEY_SUFFIXES
+            )
+        )
+        if needs_random:
+            if "{{" not in val:
+                errors.append(
+                    f"session.json key '{key}' hardcodes static value '{val}'; "
+                    "use Jinja randomization ({{random_name()}}/{{random_number(...)}}) for random-order task independence"
+                )
+            elif not _has_numeric_or_unique_entropy(val):
+                errors.append(
+                    f"session.json key '{key}' uses random_name() without numeric entropy; "
+                    "add {{random_number(100,999)}} to prevent birthday collisions across random-order runs"
+                )
+
+    answer_mode = str(session_data.get("answer_mode") or "").strip().lower()
+    task_type = str(session_data.get("task_type") or "").strip().lower()
+    if answer_mode == "update_setup" and task_type not in {"modify", "debug"}:
+        errors.append(
+            "session.json sets answer_mode='update_setup' and must also set task_type to 'modify' or 'debug'"
+        )
+    return errors
+
+
+def _extract_cfn_template_metadata(
+    cfn_path: Path,
+) -> tuple[set[str], set[str]]:
+    """Return (resource_types, jinja_var_names_used_in_top_level_name_props) from a CFN file."""
+    if not cfn_path.exists():
+        return set(), set()
+    raw_text = cfn_path.read_text(encoding="utf-8")
+    if not raw_text.strip():
+        return set(), set()
+
+    # Track Jinja vars by replacing {{ var }} with unique markers
+    var_map: dict[str, str] = {}
+
+    def _mark_var(match: re.Match[str]) -> str:
+        var_name = match.group(1)
+        marker = f"__JVAR_{len(var_map)}__"
+        var_map[marker] = var_name
+        return marker
+
+    sanitized = _JINJA_VAR_RE.sub(_mark_var, raw_text)
+    sanitized = re.sub(r"\{\{.*?\}\}", "__JINJA_EXPR__", sanitized)
+    sanitized = re.sub(r"\{%.*?%\}", "", sanitized)
+    try:
+        parsed = cfnlint.decode.cfn_yaml.loads(sanitized)
+    except Exception:
+        return set(), set()
+
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("Resources"), dict):
+        return set(), set()
+
+    resource_types: set[str] = set()
+    name_vars: set[str] = set()
+    for res in parsed["Resources"].values():
+        if not isinstance(res, dict):
+            continue
+        rtype = str(res.get("Type") or "")
+        if rtype:
+            resource_types.add(rtype)
+        props = res.get("Properties") if isinstance(res.get("Properties"), dict) else {}
+        for prop_name in _CFN_TOP_LEVEL_NAME_PROPS.get(rtype, ()):
+            prop_val = props.get(prop_name)
+            if isinstance(prop_val, str):
+                for marker, var_name in var_map.items():
+                    if marker in prop_val:
+                        name_vars.add(var_name)
+    return resource_types, name_vars
+
+
+def _check_hardcoded_cfn_resource_names(
     raw_text: str, parsed_resources: dict[str, Any], cfn_name: str
 ) -> list[str]:
-    """Reject literal static S3 BucketName values that are not randomized via Jinja or CFN intrinsics."""
-    has_s3_bucket = any(
-        isinstance(res, dict) and res.get("Type") == "AWS::S3::Bucket"
-        for res in parsed_resources.values()
-    )
-    if not has_s3_bucket:
-        return []
+    """Reject literal static physical resource names, Fn::ImportValue, and static Export names."""
+    errors: list[str] = []
+
+    if _CFN_IMPORT_VALUE_RE.search(raw_text):
+        errors.append(
+            f"{cfn_name} uses Fn::ImportValue/!ImportValue; tasks must be independent and must not import exports from other stacks"
+        )
 
     sanitized = re.sub(r"\{\{.*?\}\}", "__JINJA_VAR__", raw_text)
     sanitized = re.sub(r"\{%.*?%\}", "", sanitized)
     try:
         raw_parsed = cfnlint.decode.cfn_yaml.loads(sanitized)
     except Exception:
-        return []
+        return errors
 
-    if not isinstance(raw_parsed, dict) or not isinstance(raw_parsed.get("Resources"), dict):
+    if not isinstance(raw_parsed, dict):
+        return errors
+
+    raw_resources = raw_parsed.get("Resources")
+    if isinstance(raw_resources, dict):
+        for logical_id, res in raw_resources.items():
+            if not isinstance(res, dict):
+                continue
+            rtype = str(res.get("Type") or "")
+            name_props = _CFN_TOP_LEVEL_NAME_PROPS.get(rtype, ())
+            if not name_props:
+                continue
+            props = res.get("Properties") if isinstance(res.get("Properties"), dict) else {}
+            for prop_name in name_props:
+                val = props.get(prop_name)
+                if isinstance(val, str) and "__JINJA_VAR__" not in val:
+                    if rtype == "AWS::S3::Bucket" and prop_name == "BucketName":
+                        errors.append(
+                            f"{cfn_name} resource '{logical_id}' hardcodes static S3 BucketName '{val}'; "
+                            "use a randomized session.json '{{{{variable}}}}' or CFN intrinsic for cross-account uniqueness"
+                        )
+                    else:
+                        errors.append(
+                            f"{cfn_name} resource '{logical_id}' ({rtype}) hardcodes static {prop_name} '{val}'; "
+                            "parameterize physical resource names with a randomized session.json '{{{{variable}}}}' for task independence"
+                        )
+                elif isinstance(val, dict) and "Fn::Sub" in val:
+                    sub_val = val["Fn::Sub"]
+                    sub_str = sub_val if isinstance(sub_val, str) else (
+                        sub_val[0] if isinstance(sub_val, list) and sub_val and isinstance(sub_val[0], str) else ""
+                    )
+                    if sub_str and "${" not in sub_str and "__JINJA_VAR__" not in sub_str:
+                        errors.append(
+                            f"{cfn_name} resource '{logical_id}' ({rtype}) hardcodes static {prop_name} '{sub_str}'; "
+                            "parameterize physical resource names with a randomized session.json '{{{{variable}}}}' for task independence"
+                        )
+
+    raw_outputs = raw_parsed.get("Outputs")
+    if isinstance(raw_outputs, dict):
+        for out_key, out_def in raw_outputs.items():
+            if not isinstance(out_def, dict):
+                continue
+            export_def = out_def.get("Export")
+            if not isinstance(export_def, dict):
+                continue
+            export_name = export_def.get("Name")
+            if isinstance(export_name, str) and "__JINJA_VAR__" not in export_name and "AWS::StackName" not in export_name:
+                errors.append(
+                    f"{cfn_name} output '{out_key}' uses static Export.Name '{export_name}'; "
+                    "prefix Export.Name with ${AWS::StackName} or a randomized {{var}} to avoid cross-stack collisions"
+                )
+
+    return errors
+
+
+def _validate_no_hardcoded_resource_names_in_python(py_path: Path) -> list[str]:
+    """Reject hardcoded literal AWS physical resource names in boto3 calls inside task tests."""
+    source = py_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(py_path))
+    except SyntaxError:
         return []
 
     errors: list[str] = []
-    for logical_id, res in raw_parsed["Resources"].items():
-        if not isinstance(res, dict) or res.get("Type") != "AWS::S3::Bucket":
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
             continue
-        props = res.get("Properties") if isinstance(res.get("Properties"), dict) else {}
-        bucket_name = props.get("BucketName")
-        if isinstance(bucket_name, str) and "__JINJA_VAR__" not in bucket_name:
+        for kw in node.keywords:
+            if kw.arg not in _BOTO3_RESOURCE_NAME_KWARGS:
+                continue
+            val = kw.value
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                literal = val.value.strip()
+                if literal and not literal.startswith("/aws/service/"):
+                    errors.append(
+                        f"{py_path.name} hardcodes literal {kw.arg}='{literal}'; "
+                        "read randomized resource names from json_input[...] for task independence"
+                    )
+                    return errors
+            elif isinstance(val, (ast.List, ast.Tuple)) and val.elts:
+                if all(isinstance(e, ast.Constant) and isinstance(e.value, str) for e in val.elts):
+                    first_lit = val.elts[0].value  # type: ignore[union-attr]
+                    if first_lit and not first_lit.startswith("/aws/service/"):
+                        errors.append(
+                            f"{py_path.name} hardcodes literal {kw.arg}=['{first_lit}', ...]; "
+                            "read randomized resource names from json_input[...] for task independence"
+                        )
+                        return errors
+    return errors
+
+
+def _is_noop_function_body(stmts: list[ast.stmt]) -> bool:
+    """Return True if a function body contains only pass, docstrings, or Ellipsis."""
+    effective: list[ast.stmt] = []
+    for stmt in stmts:
+        if isinstance(stmt, ast.Pass):
+            continue
+        if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and (
+            isinstance(stmt.value.value, str) or stmt.value.value is Ellipsis
+        ):
+            continue
+        effective.append(stmt)
+    return len(effective) == 0
+
+
+def _find_pre_stack_cfn_resource_deletions(tree: ast.Module) -> list[str]:
+    """Detect CFN-managed AWS resource deletions called unconditionally before delete_task_stacks."""
+    helper_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {
+        n.name: n
+        for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.name.startswith("test_")
+    }
+
+    def _direct_ops_and_callees(node: ast.AST) -> tuple[set[str], set[str], bool]:
+        ops: set[str] = set()
+        callees: set[str] = set()
+        calls_stack_delete = False
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Attribute):
+                if sub.attr in _FORBIDDEN_PRE_STACK_CFN_DELETE_OPS:
+                    ops.add(sub.attr)
+                if sub.attr in {"delete_task_stacks", "delete_stack"}:
+                    calls_stack_delete = True
+            elif isinstance(sub, ast.Call):
+                if isinstance(sub.func, ast.Name):
+                    if sub.func.id == "delete_task_stacks":
+                        calls_stack_delete = True
+                    if sub.func.id in helper_defs:
+                        callees.add(sub.func.id)
+                elif isinstance(sub.func, ast.Attribute):
+                    if sub.func.attr in {"delete_task_stacks", "delete_stack"}:
+                        calls_stack_delete = True
+        return ops, callees, calls_stack_delete
+
+    helper_ops: dict[str, set[str]] = {}
+    helper_callees: dict[str, set[str]] = {}
+    helper_stack_delete: dict[str, bool] = {}
+    for name, fn in helper_defs.items():
+        ops, callees, calls_del = _direct_ops_and_callees(fn)
+        helper_ops[name] = ops
+        helper_callees[name] = callees
+        helper_stack_delete[name] = calls_del
+
+    # Propagate helper effects transitively (fixed point)
+    for _ in range(len(helper_defs) + 1):
+        changed = False
+        for name, callees in helper_callees.items():
+            for callee in callees:
+                before = len(helper_ops[name])
+                helper_ops[name] |= helper_ops.get(callee, set())
+                if len(helper_ops[name]) != before:
+                    changed = True
+                if helper_stack_delete.get(callee) and not helper_stack_delete[name]:
+                    helper_stack_delete[name] = True
+                    changed = True
+        if not changed:
+            break
+
+    def _node_effects(node: ast.AST) -> tuple[set[str], bool]:
+        ops, callees, calls_del = _direct_ops_and_callees(node)
+        for callee in callees:
+            ops |= helper_ops.get(callee, set())
+            if helper_stack_delete.get(callee):
+                calls_del = True
+        return ops, calls_del
+
+    def _scan_stmts(stmts: list[ast.stmt]) -> tuple[bool, set[str]]:
+        found: set[str] = set()
+        for stmt in stmts:
+            if isinstance(stmt, ast.Try):
+                saw_del, body_ops = _scan_stmts(stmt.body)
+                found |= body_ops
+                if saw_del:
+                    # Any except/else/finally handler runs AFTER delete_task_stacks was attempted
+                    return True, found
+                for handler in stmt.handlers:
+                    h_del, h_ops = _scan_stmts(handler.body)
+                    found |= h_ops
+                    if h_del:
+                        return True, found
+                if stmt.orelse:
+                    o_del, o_ops = _scan_stmts(stmt.orelse)
+                    found |= o_ops
+                    if o_del:
+                        return True, found
+                if stmt.finalbody:
+                    f_del, f_ops = _scan_stmts(stmt.finalbody)
+                    found |= f_ops
+                    if f_del:
+                        return True, found
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith)):
+                header_nodes: list[ast.AST] = []
+                if isinstance(stmt, (ast.If, ast.While)):
+                    header_nodes.append(stmt.test)
+                elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    header_nodes.append(stmt.iter)
+                elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                    header_nodes.extend(item.context_expr for item in stmt.items)
+                for hnode in header_nodes:
+                    h_ops, h_del = _node_effects(hnode)
+                    if h_del:
+                        return True, found
+                    found |= h_ops
+                b_del, b_ops = _scan_stmts(stmt.body)
+                found |= b_ops
+                if b_del:
+                    return True, found
+                orelse = getattr(stmt, "orelse", None)
+                if orelse:
+                    o_del, o_ops = _scan_stmts(orelse)
+                    found |= o_ops
+                    if o_del:
+                        return True, found
+            else:
+                s_ops, s_del = _node_effects(stmt)
+                if s_del:
+                    return True, found
+                found |= s_ops
+        return False, found
+
+    violations: set[str] = set()
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            saw_del, pre_ops = _scan_stmts(node.body)
+            if saw_del:
+                violations |= pre_ops
+    return sorted(violations)
+
+
+def _validate_test_06_cleanup(
+    cleanup_path: Path,
+    session_keys: set[str],
+    *,
+    setup_resource_types: set[str],
+    answer_resource_types: set[str],
+    is_update_setup: bool,
+) -> list[str]:
+    """Verify complete, idempotent cleanup in test_06_cleanup.py for all task archetypes."""
+    source = cleanup_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+
+    try:
+        tree = ast.parse(source, filename=str(cleanup_path))
+    except SyntaxError:
+        return []
+
+    test_funcs = [
+        n
+        for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")
+    ]
+    if not test_funcs:
+        errors.append("test_06_cleanup.py must define a test_cleanup(json_input) function")
+        return errors
+
+    if all(_is_noop_function_body(fn.body) for fn in test_funcs):
+        errors.append("test_06_cleanup.py must not be a no-op stub")
+        return errors
+
+    referenced_attrs: set[str] = set()
+    called_names: set[str] = set()
+    has_try_except = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Try):
+            has_try_except = True
+        elif isinstance(node, ast.Attribute):
+            referenced_attrs.add(node.attr)
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                referenced_attrs.add(node.func.attr)
+            elif isinstance(node.func, ast.Name):
+                called_names.add(node.func.id)
+
+    has_stack_delete = (
+        "delete_task_stacks" in called_names
+        or "delete_task_stacks" in referenced_attrs
+        or "delete_stack" in referenced_attrs
+    )
+    if not has_stack_delete:
+        errors.append(
+            "test_06_cleanup.py must call delete_task_stacks(json_input) to remove CloudFormation stacks"
+        )
+    else:
+        pre_stack_cfn_deletes = _find_pre_stack_cfn_resource_deletions(tree)
+        if pre_stack_cfn_deletes:
             errors.append(
-                f"{cfn_name} resource '{logical_id}' hardcodes static S3 BucketName '{bucket_name}'; "
-                "use a randomized session.json '{{{{variable}}}}' or CFN intrinsic for cross-account uniqueness"
+                f"test_06_cleanup.py deletes CFN-managed AWS resource(s) ({', '.join(pre_stack_cfn_deletes)}) "
+                "unconditionally before delete_task_stacks(json_input); follow strict CFN-first ordering "
+                "(only clear non-CFN data contents / active runs pre-stack, run delete_task_stacks first, "
+                "and detach external attachments only in an except fallback or post-stack)"
             )
+
+    uses_boto3 = "boto3" in source
+    if uses_boto3:
+        if not _AWS_REGION_INPUT_RE.search(source):
+            errors.append(
+                "test_06_cleanup.py must pass region_name=json_input['aws_region'] to boto3 clients for multi-region portability"
+            )
+        if not has_try_except:
+            errors.append(
+                "test_06_cleanup.py must wrap boto3 cleanup calls in try/except ClientError to ignore NotFound errors idempotently"
+            )
+
+    has_boto3_cleanup_call = any(
+        attr.startswith(_CLEANUP_METHOD_PREFIXES) or attr in _CLEANUP_METHOD_PREFIXES
+        for attr in referenced_attrs
+    )
+
+    is_create_task = (not setup_resource_types) and (not is_update_setup)
+    if is_create_task:
+        if not uses_boto3 or not has_boto3_cleanup_call:
+            errors.append(
+                "test_06_cleanup.py for 'create' tasks (empty setup.cfn.yaml) must include idempotent boto3 "
+                "cleanup deleting all student/answer-created resources (not just delete_task_stacks)"
+            )
+        task_keys = session_keys - _BUILTIN_SESSION_KEYS
+        if task_keys and uses_boto3:
+            referenced = set(_JSON_INPUT_KEY_RE.findall(source))
+            if not (referenced & task_keys):
+                errors.append(
+                    "test_06_cleanup.py for 'create' tasks must reference task-specific session.json key(s) via json_input[...] to clean up student-created resources"
+                )
+
+    all_types = setup_resource_types | answer_resource_types
+
+    # CFN-blocking state & deletion-cooldown cleanup checks across ALL archetypes (create/modify/debug)
+    if "AWS::S3::Bucket" in all_types:
+        s3_empty_tokens = (
+            "delete_objects",
+            "delete_object",
+            "list_object_versions",
+            "object_versions",
+            "list_objects_v2",
+            "list_objects",
+            "objects.all",
+        )
+        if not uses_boto3 or not any(tok in source for tok in s3_empty_tokens):
+            errors.append(
+                "test_06_cleanup.py must empty S3 bucket objects and versions via boto3 (e.g., list_object_versions + delete_objects) before/with stack deletion"
+            )
+
+    if "AWS::ECR::Repository" in all_types:
+        ecr_clean_ok = (
+            "batch_delete_image" in source
+            or "list_images" in source
+            or ("delete_repository" in source and "force=True" in re.sub(r"\s+", "", source))
+        )
+        if not uses_boto3 or not ecr_clean_ok:
+            errors.append(
+                "test_06_cleanup.py must delete ECR images (batch_delete_image / list_images) or call delete_repository(..., force=True) so non-empty repos do not block deletion"
+            )
+
+    if "AWS::SecretsManager::Secret" in all_types:
+        compact = re.sub(r"\s+", "", source)
+        if not uses_boto3 or "ForceDeleteWithoutRecovery=True" not in compact:
+            errors.append(
+                "test_06_cleanup.py must call delete_secret(..., ForceDeleteWithoutRecovery=True) for Secrets Manager secrets to prevent pending-deletion cooldown collisions"
+            )
+
+    if "AWS::Events::Rule" in all_types and is_create_task:
+        if not uses_boto3 or "remove_targets" not in source:
+            errors.append(
+                "test_06_cleanup.py for 'create' tasks must detach EventBridge rule targets via remove_targets before deleting rules"
+            )
+
+    if ({"AWS::ApiGateway::UsagePlan", "AWS::ApiGateway::ApiKey"} & all_types) and is_create_task:
+        apigw_tokens = (
+            "delete_usage_plan_key",
+            "update_usage_plan",
+            "delete_usage_plan",
+            "delete_api_key",
+        )
+        if not uses_boto3 or not any(tok in source for tok in apigw_tokens):
+            errors.append(
+                "test_06_cleanup.py for 'create' tasks must clean up API Gateway usage plan keys / usage plans / API keys via boto3"
+            )
+
+    if "AWS::Lambda::EventSourceMapping" in all_types and is_create_task:
+        if not uses_boto3 or "delete_event_source_mapping" not in source:
+            errors.append(
+                "test_06_cleanup.py for 'create' tasks must clean up Lambda/Kinesis event source mappings via delete_event_source_mapping"
+            )
+
+    if ({"AWS::EFS::FileSystem", "AWS::EFS::MountTarget"} & all_types) and is_create_task:
+        if not uses_boto3 or "delete_mount_target" not in source:
+            errors.append(
+                "test_06_cleanup.py for 'create' tasks must delete EFS mount targets (delete_mount_target) before deleting EFS file systems"
+            )
+
+    if "AWS::RDS::DBInstance" in all_types:
+        compact = re.sub(r"\s+", "", source)
+        if ("delete_db_instance" in source or is_create_task) and "SkipFinalSnapshot=True" not in compact:
+            errors.append(
+                "test_06_cleanup.py must pass SkipFinalSnapshot=True when deleting RDS DB instances"
+            )
+
+    if "AWS::StepFunctions::StateMachine" in all_types:
+        if not uses_boto3 or "stop_execution" not in source:
+            errors.append(
+                "test_06_cleanup.py must stop RUNNING Step Functions executions (stop_execution) before/with stack deletion"
+            )
+
+    if "AWS::Glue::Job" in all_types:
+        if not uses_boto3 or "batch_stop_job_run" not in source:
+            errors.append(
+                "test_06_cleanup.py must stop active Glue job runs (batch_stop_job_run) before/with stack deletion"
+            )
+
+    if "AWS::Lambda::Function" in all_types:
+        if not uses_boto3 or "delete_log_group" not in source:
+            errors.append(
+                "test_06_cleanup.py must idempotently delete runtime-created Lambda CloudWatch log groups (delete_log_group for /aws/lambda/...)"
+            )
+
+    return errors
+
+
+def _validate_botocore_exceptions_and_paginators(py_path: Path) -> list[str]:
+    """Validate client.exceptions.<Name> and client.get_paginator('<op>') offline against botocore models."""
+    source = py_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(py_path))
+    except SyntaxError:
+        return []
+
+    # Map variable name -> boto3 service name (handles both direct assignment and annotated assignment)
+    client_vars: dict[str, str] = {}
+    for node in ast.walk(tree):
+        call_node: ast.Call | None = None
+        target_names: list[str] = []
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call):
+            call_node = node.value
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    target_names.append(tgt.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.value, ast.Call):
+            call_node = node.value
+            if isinstance(node.target, ast.Name):
+                target_names.append(node.target.id)
+        if call_node is None or not target_names:
+            continue
+        if (
+            isinstance(call_node.func, ast.Attribute)
+            and call_node.func.attr == "client"
+            and call_node.args
+            and isinstance(call_node.args[0], ast.Constant)
+            and isinstance(call_node.args[0].value, str)
+        ):
+            svc = call_node.args[0].value.strip().lower()
+            for name in target_names:
+                client_vars[name] = svc
+
+    if not client_vars:
+        return []
+
+    bc_session = _get_botocore_session()
+    errors: list[str] = []
+
+    for node in ast.walk(tree):
+        # Check client.exceptions.<ExcName>
+        if (
+            isinstance(node, ast.Attribute)
+            and isinstance(node.value, ast.Attribute)
+            and node.value.attr == "exceptions"
+            and isinstance(node.value.value, ast.Name)
+            and node.value.value.id in client_vars
+        ):
+            var_name = node.value.value.id
+            service = client_vars[var_name]
+            exc_name = node.attr
+            try:
+                sm = bc_session.get_service_model(service)
+                valid_excs = {shape.name for shape in sm.error_shapes} | {"ClientError"}
+            except Exception:
+                continue
+            if exc_name not in valid_excs:
+                errors.append(
+                    f"{py_path.name} references unknown boto3 exception '{var_name}.exceptions.{exc_name}' "
+                    f"on service '{service}' (raises AttributeError at runtime)"
+                )
+
+        # Check client.get_paginator('<op>')
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get_paginator"
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id in client_vars
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            var_name = node.func.value.id
+            service = client_vars[var_name]
+            op_name = node.args[0].value
+            try:
+                pm = bc_session.get_paginator_model(service)
+                valid_ops = {botocore.xform_name(k) for k in pm._paginator_config}
+            except Exception:
+                valid_ops = set()
+            if op_name not in valid_ops:
+                errors.append(
+                    f"{py_path.name} calls unsupported paginator '{var_name}.get_paginator({op_name!r})' "
+                    f"for service '{service}'"
+                )
+
+    return errors
+
+
+def _validate_pagination_usage(py_path: Path) -> list[str]:
+    """Ensure account-wide AWS list/describe API calls in tests use pagination."""
+    source = py_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(py_path))
+    except SyntaxError:
+        return []
+
+    called_list_apis: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in _PAGINATED_LIST_API_METHODS:
+                called_list_apis.append(node.func.attr)
+
+    if not called_list_apis:
+        return []
+
+    if any(tok in source for tok in _PAGINATION_GUARD_TOKENS):
+        return []
+
+    return [
+        f"{py_path.name} calls unpaginated account-wide API '{called_list_apis[0]}()'; "
+        "use client.get_paginator(...) or a nextToken/position/Marker loop so random-order runs never miss resources past page 1"
+    ]
+
+
+def _validate_test_04_challenge(challenge_path: Path) -> list[str]:
+    """Validate test_04_challenge.py defines a test function, uses aws_region, and avoids timestamp-only execution names."""
+    source = challenge_path.read_text(encoding="utf-8")
+    errors: list[str] = []
+    try:
+        tree = ast.parse(source, filename=str(challenge_path))
+    except SyntaxError:
+        return []
+
+    test_funcs = [
+        n
+        for n in tree.body
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name.startswith("test_")
+    ]
+    if not test_funcs:
+        errors.append(
+            "test_04_challenge.py exists but defines no test_* function (pytest exits with code 5 on comment-only/empty test files)"
+        )
+        return errors
+
+    if "boto3" in source and not _AWS_REGION_INPUT_RE.search(source):
+        errors.append(
+            "test_04_challenge.py must pass region_name=json_input['aws_region'] to boto3 clients for multi-region portability"
+        )
+
+    if (
+        "start_execution" in source
+        and "time.time()" in source
+        and "uuid" not in source
+        and "token_hex" not in source
+        and "random" not in source
+    ):
+        errors.append(
+            "test_04_challenge.py uses time.time() for start_execution name without UUID/random entropy; "
+            "append uuid.uuid4().hex to prevent 1-second execution name collisions"
+        )
+
+    errors.extend(_validate_pagination_usage(challenge_path))
     return errors
 
 
@@ -340,7 +1261,8 @@ def _validate_cfn_file(
             return errors
         return errors + [f"{cfn_path.name} must define a non-empty Resources section"]
 
-    errors.extend(_check_static_s3_bucket_names(raw_text, resources, cfn_path.name))
+    errors.extend(_check_hardcoded_cfn_resource_names(raw_text, resources, cfn_path.name))
+    errors.extend(_validate_no_cross_task_references(cfn_path, raw_text, cfn_path.parent.name))
     errors.extend(check_academy_cfn_policy(resources, restricted_types))
 
     try:
@@ -533,47 +1455,65 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
                 task_directory=str(task_dir),
             )
 
+    setup_path = task_dir / "setup.cfn.yaml"
+    answer_path = task_dir / "answer.cfn.yaml"
+    wrong_answer_path = task_dir / "wrong_answer.cfn.yaml"
+    setup_resource_types, setup_name_vars = _extract_cfn_template_metadata(setup_path)
+    answer_resource_types, answer_name_vars = _extract_cfn_template_metadata(answer_path)
+    _, wrong_name_vars = _extract_cfn_template_metadata(wrong_answer_path)
+    cfn_name_vars = setup_name_vars | answer_name_vars | wrong_name_vars
+
     errors: list[str] = []
     errors.extend(
         _validate_portability(session_path, session_raw, check_region=True, check_aws_ids=True)
     )
-    for key, val in session_data.items():
-        if "bucket" in key.lower() and isinstance(val, str) and "{{" not in val:
-            errors.append(
-                f"session.json key '{key}' must use Jinja randomization ({{{{random_name()}}}}/{{{{random_number(...)}}}}) for globally unique S3 bucket names"
-            )
+    errors.extend(_validate_no_cross_task_references(session_path, session_raw, task_dir.name))
+    errors.extend(_validate_session_randomization(session_data, cfn_name_vars))
 
     errors.extend(
         _validate_portability(concept_path, concept_text, check_region=False, check_aws_ids=True)
     )
     errors.extend(_validate_jinja_syntax(instruction_path))
     errors.extend(_validate_instruction_md(instruction_path, session_data))
+    errors.extend(
+        _validate_no_cross_task_references(instruction_path, instruction_text, task_dir.name)
+    )
 
     session_keys = set(session_data.keys())
     for py_file in sorted(task_dir.glob("*.py")):
+        py_text = py_file.read_text(encoding="utf-8")
         errors.extend(_validate_python_ast(py_file))
         errors.extend(_validate_session_key_references(py_file, session_keys))
         errors.extend(
-            _validate_portability(
-                py_file, py_file.read_text(encoding="utf-8"), check_region=True, check_aws_ids=True
-            )
+            _validate_portability(py_file, py_text, check_region=True, check_aws_ids=True)
         )
+        errors.extend(_validate_no_cross_task_references(py_file, py_text, task_dir.name))
+        if py_file.name.startswith("test_"):
+            errors.extend(_validate_no_hardcoded_resource_names_in_python(py_file))
+            errors.extend(_validate_botocore_exceptions_and_paginators(py_file))
 
     errors.extend(_validate_test_05_check(task_dir / "test_05_check.py", session_keys))
+    errors.extend(_validate_pagination_usage(task_dir / "test_05_check.py"))
     challenge_path = task_dir / "test_04_challenge.py"
     if challenge_path.exists():
-        ch_source = challenge_path.read_text(encoding="utf-8")
-        if "boto3" in ch_source and not _AWS_REGION_INPUT_RE.search(ch_source):
-            errors.append(
-                "test_04_challenge.py must pass region_name=json_input['aws_region'] to boto3 clients for multi-region portability"
-            )
+        errors.extend(_validate_test_04_challenge(challenge_path))
 
     answer_mode = str(session_data.get("answer_mode") or "").strip().lower()
     is_update_setup = answer_mode == "update_setup"
+    errors.extend(
+        _validate_test_06_cleanup(
+            task_dir / "test_06_cleanup.py",
+            session_keys,
+            setup_resource_types=setup_resource_types,
+            answer_resource_types=answer_resource_types,
+            is_update_setup=is_update_setup,
+        )
+    )
+
     context = _dummy_session_context(session_data)
     errors.extend(
         _validate_cfn_file(
-            task_dir / "setup.cfn.yaml",
+            setup_path,
             context,
             VALIDATION_CONFIG.restricted_cfn_resource_types,
             allow_empty=not is_update_setup,
@@ -581,7 +1521,7 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
     )
     errors.extend(
         _validate_cfn_file(
-            task_dir / "answer.cfn.yaml",
+            answer_path,
             context,
             VALIDATION_CONFIG.restricted_cfn_resource_types,
             allow_empty=False,
@@ -590,12 +1530,12 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
     if is_update_setup:
         setup_norm = "\n".join(
             line.strip()
-            for line in (task_dir / "setup.cfn.yaml").read_text(encoding="utf-8").splitlines()
+            for line in setup_path.read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.strip().startswith("#")
         )
         ans_norm = "\n".join(
             line.strip()
-            for line in (task_dir / "answer.cfn.yaml").read_text(encoding="utf-8").splitlines()
+            for line in answer_path.read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.strip().startswith("#")
         )
         if setup_norm == ans_norm:
@@ -603,7 +1543,6 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
                 "answer.cfn.yaml must differ from setup.cfn.yaml when answer_mode == 'update_setup'"
             )
 
-    wrong_answer_path = task_dir / "wrong_answer.cfn.yaml"
     if wrong_answer_path.exists():
         errors.extend(
             _validate_cfn_file(
@@ -615,7 +1554,7 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
         )
         ans_norm = "\n".join(
             line.strip()
-            for line in (task_dir / "answer.cfn.yaml").read_text(encoding="utf-8").splitlines()
+            for line in answer_path.read_text(encoding="utf-8").splitlines()
             if line.strip() and not line.strip().startswith("#")
         )
         wrong_norm = "\n".join(

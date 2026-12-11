@@ -63,6 +63,7 @@ def test_review_task_fairness_extracts_structured_output(tmp_path: Path):
     (task_dir / "setup.cfn.yaml").write_text("Resources: {}", encoding="utf-8")
     (task_dir / "answer.cfn.yaml").write_text("Resources: {A: {Type: AWS::SQS::Queue}}", encoding="utf-8")
     (task_dir / "test_05_check.py").write_text("assert True", encoding="utf-8")
+    (task_dir / "test_06_cleanup.py").write_text("def test_cleanup(json_input): pass", encoding="utf-8")
 
     expected = TaskFairnessReview(
         passed=True,
@@ -76,6 +77,7 @@ def test_review_task_fairness_extracts_structured_output(tmp_path: Path):
         assert "010_cw_test" in prompt
         assert "FILE: instruction.md" in prompt
         assert "FILE: test_05_check.py" in prompt
+        assert "FILE: test_06_cleanup.py" in prompt
         return SimpleNamespace(structured_output=expected)
 
     review, raw = review_task_fairness(fake_reviewer, task_dir)
@@ -105,6 +107,22 @@ def test_classify_failure_stage():
             TestResult(is_valid=False, reason="Pytest failed", task_id="1", task_directory=".", raw_output="test_05_check.py AssertionError"),
         )
         == "check_test"
+    )
+
+    assert (
+        runner.classify_failure_stage(
+            ValidationResult(is_valid=False, reason="test_06_cleanup.py must empty S3 bucket", task_id="1", task_directory="."),
+            TestResult(is_valid=False, reason="skipped", task_id="1", task_directory="."),
+        )
+        == "cleanup"
+    )
+
+    assert (
+        runner.classify_failure_stage(
+            ValidationResult(is_valid=True, reason="ok", task_id="1", task_directory="."),
+            TestResult(is_valid=False, reason="Pytest failed", task_id="1", task_directory=".", raw_output="Stack DELETE_FAILED: BucketNotEmpty"),
+        )
+        == "cleanup"
     )
 
 

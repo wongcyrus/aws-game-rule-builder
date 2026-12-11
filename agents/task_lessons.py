@@ -153,6 +153,35 @@ def distill_lessons_from_failure(
                 "to eliminate cfn-lint schema errors and unused Parameters before finishing.",
             )
         )
+    if (
+        "test_06_cleanup" in combined
+        or "DELETE_FAILED" in combined
+        or "ForceDeleteWithoutRecovery" in combined
+        or "BucketNotEmpty" in combined
+        or "RepositoryNotEmptyException" in combined
+    ):
+        extracted.append(
+            (
+                "cleanup",
+                "Ensure test_06_cleanup.py follows strict CFN-first idempotent ordering with region_name=json_input['aws_region']: "
+                "pre-stack ONLY non-CFN data contents/active runs (S3 object versions, ECR batch_delete_image, stop_execution, batch_stop_job_run), "
+                "call delete_task_stacks first (detaching student-added external attachments only in an except fallback + retry), "
+                "and post-stack clean unmanaged side effects (/aws/lambda/* logs, SecretsManager ForceDeleteWithoutRecovery=True) plus all create-task student resources.",
+            )
+        )
+    if (
+        "hardcodes static" in combined
+        or "cross-task" in combined.lower()
+        or "ImportValue" in combined
+        or "randomization" in combined.lower()
+    ):
+        extracted.append(
+            (
+                "independence",
+                "Parameterize every AWS physical resource name via randomized session.json {{variables}} "
+                "({{random_name()}}/{{random_number(...)}}) with zero hardcoded names or cross-task references.",
+            )
+        )
     return extracted
 
 

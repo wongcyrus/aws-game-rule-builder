@@ -63,7 +63,8 @@ IDEA_AGENT_INSTRUCTIONS = (
     "   - `create`: student creates new resources from scratch (`setup.cfn.yaml` empty).\n"
     "   - `modify`: `setup.cfn.yaml` pre-creates misconfigured resources (wrong timeout, encryption, retention, tag, etc.) and student updates them.\n"
     "   - `debug`: `setup.cfn.yaml` pre-creates a broken integration (e.g., bad Lambda env var, missing permission, broken SQS/DynamoDB target) verified by a live `test_04_challenge.py` trigger before `test_05_check.py` checks DB/queue/logs.\n"
-    "7. Keep BEGINNER tasks fast-provisioning (<90s internal reference setup/cleanup); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
+    "7. **Task Independence & Random-Order Safety**: Every variation MUST be 100% self-contained and safe to execute in ANY random order alongside any other tasks. NEVER assume prior tasks have run, NEVER share hardcoded resource names across tasks, and design every variation so all resources derive from unique per-task randomized Jinja variables (preventing collisions with service deletion cooldowns like SQS 60s queue recreation or Secrets Manager pending deletion) and can be completely, idempotently torn down in `test_06_cleanup.py`.\n"
+    "8. Keep BEGINNER tasks fast-provisioning (<90s internal reference setup/cleanup); avoid slow RDS DB clusters unless an ADVANCED variation specifically requires them.\n"
 )
 
 

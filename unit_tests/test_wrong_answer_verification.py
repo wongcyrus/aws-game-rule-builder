@@ -48,6 +48,17 @@ def _write_valid_task(task_dir: Path, *, wrong_answer_yaml: str | None = None) -
     )
     if wrong_answer_yaml is not None:
         (task_dir / "wrong_answer.cfn.yaml").write_text(wrong_answer_yaml, encoding="utf-8")
+    else:
+        (task_dir / "wrong_answer.cfn.yaml").write_text(
+            "AWSTemplateFormatVersion: '2010-09-09'\n"
+            "Resources:\n"
+            "  TargetQueue:\n"
+            "    Type: AWS::SQS::Queue\n"
+            "    Properties:\n"
+            "      QueueName: '{{queue_name}}'\n"
+            "      VisibilityTimeout: 30\n",
+            encoding="utf-8",
+        )
 
     (task_dir / "test_01_setup.py").write_text(
         "from helper.aws_cfn_helper import deploy_setup\ndef test_setup(json_input):\n    deploy_setup(json_input)\n",
@@ -71,7 +82,17 @@ def _write_valid_task(task_dir: Path, *, wrong_answer_yaml: str | None = None) -
         encoding="utf-8",
     )
     (task_dir / "test_06_cleanup.py").write_text(
-        "from helper.aws_cfn_helper import delete_task_stacks\ndef test_cleanup(json_input):\n    delete_task_stacks(json_input)\n",
+        "import boto3\n"
+        "from botocore.exceptions import ClientError\n"
+        "from helper.aws_cfn_helper import delete_task_stacks\n\n"
+        "def test_cleanup(json_input):\n"
+        "    delete_task_stacks(json_input)\n"
+        "    sqs = boto3.client('sqs', region_name=json_input['aws_region'])\n"
+        "    try:\n"
+        "        url = sqs.get_queue_url(QueueName=json_input['queue_name'])['QueueUrl']\n"
+        "        sqs.delete_queue(QueueUrl=url)\n"
+        "    except ClientError:\n"
+        "        pass\n",
         encoding="utf-8",
     )
 

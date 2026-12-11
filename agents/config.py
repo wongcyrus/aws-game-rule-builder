@@ -255,13 +255,14 @@ class ValidationConfig:
         "session.json",
         "setup.cfn.yaml",
         "answer.cfn.yaml",
+        "wrong_answer.cfn.yaml",
         "test_01_setup.py",
         "test_02_ready.py",
         "test_03_answer.py",
         "test_05_check.py",
         "test_06_cleanup.py",
     )
-    cfn_files: tuple[str, ...] = ("setup.cfn.yaml", "answer.cfn.yaml")
+    cfn_files: tuple[str, ...] = ("setup.cfn.yaml", "answer.cfn.yaml", "wrong_answer.cfn.yaml")
     template_files: tuple[str, ...] = ("setup.cfn.yaml", "answer.cfn.yaml", "instruction.md")
     restricted_cfn_resource_types: tuple[str, ...] = FORBIDDEN_CFN_RESOURCE_TYPES
 
