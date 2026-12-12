@@ -391,8 +391,48 @@ def _validate_portability(
     return errors
 
 
+_CHALLENGE_FORBIDDEN_VAR_PREFIXES: tuple[str, ...] = (
+    "wrong_",
+    "decoy_",
+    "broken_",
+    "bad_",
+)
+_CHALLENGE_INTERNAL_VAR_PREFIXES: tuple[str, ...] = (
+    "challenge_",
+    "wrong_",
+    "decoy_",
+    "broken_",
+    "bad_",
+)
+_CHALLENGE_FORBIDDEN_LITERAL_RE = re.compile(
+    r"\b(?:wrong|decoy|broken|bad)_[a-zA-Z0-9_]+\b"
+)
+
+_INSTRUCTION_MIN_NON_WS_CHARS = 200
+_INSTRUCTION_CONSOLE_RE = re.compile(
+    r"(?:aws\s+management\s+console|\bconsole\b)", re.IGNORECASE
+)
+_INSTRUCTION_CLI_SECTION_RE = re.compile(
+    r"(?m)^#{1,4}\s*(?:Option\s*B\b[^\n]*\bCLI\b|[^\n]*\bAWS\s+CLI\b)",
+    re.IGNORECASE,
+)
+_INSTRUCTION_CLI_CMD_RE = re.compile(
+    r"\baws\s+(?:"
+    r"(?:s3|s3api|sqs|sns|lambda|dynamodb|ec2|ecs|ecr|efs|rds|iam|sts|ssm|logs|events|"
+    r"stepfunctions|apigateway|apigatewayv2|cloudwatch|secretsmanager|kinesis|firehose|"
+    r"glue|kms|route53|cloudfront|elbv2|elb|autoscaling|backup|scheduler|pipes|athena|"
+    r"cognito-idp|wafv2|cloudformation|codebuild|codedeploy|codepipeline|batch|eks|"
+    r"elasticache|redshift|acm|cloudtrail|configservice|guardduty|securityhub|configure)"
+    r"\s+[a-z][a-z0-9-]+"
+    r"|[a-z0-9-]+\s+[a-z][a-z0-9]*-[a-z0-9-]+"
+    r"|[a-z0-9-]+\s+[a-z][a-z0-9-]+\s+--[a-z]"
+    r")"
+)
+_INSTRUCTION_VERIFY_RE = re.compile(r"(?:^|\n)#{1,4}\s*verify\b|\bverify\s+before\s+submitting\b", re.IGNORECASE)
+
+
 def _validate_instruction_md(instruction_path: Path, session_data: dict[str, Any]) -> list[str]:
-    """Ensure instruction.md is student-facing, portable, and mentions all task variables."""
+    """Ensure instruction.md is a student-facing, portable, Console-only Detailed Guide without copy-paste CLI commands."""
     raw_text = instruction_path.read_text(encoding="utf-8")
     errors: list[str] = []
 
@@ -421,33 +461,74 @@ def _validate_instruction_md(instruction_path: Path, session_data: dict[str, Any
         )
     )
 
+    forbidden_lit = _CHALLENGE_FORBIDDEN_LITERAL_RE.search(raw_text)
+    if forbidden_lit:
+        errors.append(
+            f"instruction.md must not leak internal fixture variable or identifier '{forbidden_lit.group(0)}'"
+        )
+
+    jinja_syntax_errors = _validate_jinja_syntax(instruction_path)
+    if not jinja_syntax_errors:
+        strict_env = Environment(undefined=StrictUndefined)
+        try:
+            rendered = strict_env.from_string(raw_text).render(**_dummy_session_context(session_data))
+            if "{{" in rendered or "}}" in rendered:
+                errors.append(
+                    "instruction.md leaves unrendered Jinja braces ('{{' or '}}') after rendering"
+                )
+        except Exception as exc:
+            errors.append(
+                f"instruction.md Jinja2 render error (undefined variable or expression): {exc}"
+            )
+
     for key in session_data:
-        if key in _BUILTIN_SESSION_KEYS or key.startswith("challenge_"):
+        if key in _BUILTIN_SESSION_KEYS or key.startswith(_CHALLENGE_INTERNAL_VAR_PREFIXES):
             continue
         if not re.search(rf"\{{\{{\s*{re.escape(key)}\s*\}}\}}", raw_text):
             errors.append(
                 f"instruction.md must include session variable '{{{{{key}}}}}' so students know the expected value"
             )
 
+    # Actionable Console-only Detailed Guide quality checks (reject thin stubs and copy-paste CLI cheat sheets)
+    non_ws_len = len(re.sub(r"\s+", "", raw_text))
+    if non_ws_len < _INSTRUCTION_MIN_NON_WS_CHARS:
+        errors.append(
+            f"instruction.md is too thin ({non_ws_len} non-whitespace chars; minimum {_INSTRUCTION_MIN_NON_WS_CHARS}) "
+            "to serve as a -50% marks Detailed Guide; include Diagnosis/Overview, Step-by-Step Guide (AWS Management Console), and Verify Before Submitting"
+        )
+
+    has_numbered_steps = all(
+        re.search(rf"(?m)^\s*{step}\.\s+\S", raw_text) for step in (1, 2, 3)
+    )
+    if not has_numbered_steps:
+        errors.append(
+            "instruction.md Detailed Guide must contain numbered step-by-step instructions (1., 2., 3., ...)"
+        )
+
+    if not _INSTRUCTION_CONSOLE_RE.search(raw_text):
+        errors.append(
+            "instruction.md Detailed Guide must include an AWS Management Console walkthrough (Step-by-Step Guide (AWS Management Console))"
+        )
+
+    cli_cmd_match = _INSTRUCTION_CLI_CMD_RE.search(raw_text)
+    cli_section_match = _INSTRUCTION_CLI_SECTION_RE.search(raw_text)
+    if cli_cmd_match:
+        errors.append(
+            "instruction.md must be an AWS Management Console guide and must NOT include copy-paste AWS CLI commands "
+            f"(found '{cli_cmd_match.group(0)}')"
+        )
+    elif cli_section_match:
+        errors.append(
+            "instruction.md must be an AWS Management Console guide and must NOT include an AWS CLI solution section "
+            f"(found '{cli_section_match.group(0).strip()}')"
+        )
+
+    if not _INSTRUCTION_VERIFY_RE.search(raw_text):
+        errors.append(
+            "instruction.md Detailed Guide must include a 'Verify Before Submitting' section so students can verify in the AWS Management Console before grading"
+        )
+
     return errors
-
-
-_CHALLENGE_FORBIDDEN_VAR_PREFIXES: tuple[str, ...] = (
-    "wrong_",
-    "decoy_",
-    "broken_",
-    "bad_",
-)
-_CHALLENGE_INTERNAL_VAR_PREFIXES: tuple[str, ...] = (
-    "challenge_",
-    "wrong_",
-    "decoy_",
-    "broken_",
-    "bad_",
-)
-_CHALLENGE_FORBIDDEN_LITERAL_RE = re.compile(
-    r"\b(?:wrong|decoy|broken|bad)_[a-zA-Z0-9_]+\b"
-)
 
 
 def _validate_challenge_md(

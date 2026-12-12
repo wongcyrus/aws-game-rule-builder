@@ -76,6 +76,15 @@ def test_strands_agent_factories_create_agents():
     assert "challenge.md" in gen.system_prompt
     assert "challenge.md" in fixer.system_prompt
     assert "challenge.md" in reviewer.system_prompt
+    assert "Step-by-Step Guide (AWS Management Console)" in gen.system_prompt
+    assert "Verify Before Submitting" in gen.system_prompt
+    assert "NEVER include copy-paste AWS CLI commands" in gen.system_prompt
+    assert "Step-by-Step Guide (AWS Management Console)" in fixer.system_prompt
+    assert "copy-paste AWS CLI" in fixer.system_prompt
+    assert "Step-by-Step Guide (AWS Management Console)" in reviewer.system_prompt
+    assert "copy-paste AWS CLI" in reviewer.system_prompt
+    assert "AWS Knowledge MCP" in gen.system_prompt
+    assert "AWS Knowledge MCP" in fixer.system_prompt
     assert "test_06_cleanup.py" in reviewer.system_prompt
 
     knowledge_client = create_aws_knowledge_mcp_client(AWS_KNOWLEDGE_MCP_URL)

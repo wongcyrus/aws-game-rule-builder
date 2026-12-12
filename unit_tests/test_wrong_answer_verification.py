@@ -20,7 +20,15 @@ def _write_valid_task(task_dir: Path, *, wrong_answer_yaml: str | None = None) -
         encoding="utf-8",
     )
     (task_dir / "instruction.md").write_text(
-        "Create SQS queue `{{queue_name}}` in `{{aws_region}}` with VisibilityTimeout `90` seconds.",
+        "## Overview\n"
+        "Create standard Amazon SQS queue `{{queue_name}}` in `{{aws_region}}` with VisibilityTimeout `90` seconds.\n"
+        "You may follow the AWS Management Console steps below or use any equivalent AWS tool.\n\n"
+        "## Step-by-Step Guide (AWS Management Console)\n"
+        "1. Open **Amazon SQS** in the AWS Management Console in `{{aws_region}}`.\n"
+        "2. Click **Create queue**, choose **Standard**, and set **Name** to `{{queue_name}}`.\n"
+        "3. Under **Configuration**, set **Visibility timeout** to `90` seconds and click **Create queue**.\n\n"
+        "## Verify Before Submitting\n"
+        "In the **Amazon SQS** console, open `{{queue_name}}` and confirm **Visibility timeout** shows `90 seconds`.\n",
         encoding="utf-8",
     )
     (task_dir / "concept.md").write_text(

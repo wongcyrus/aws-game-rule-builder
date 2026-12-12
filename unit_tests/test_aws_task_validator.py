@@ -4,6 +4,27 @@ from pathlib import Path
 from agents.aws_task_validator import validate_cfn_local, validate_task_directory
 
 
+def _make_detailed_instruction(
+    var_placeholder: str = "{{queue_name}}",
+    *,
+    service_cli: str = "",
+    extra: str = "",
+) -> str:
+    del service_cli  # Console-only Detailed Guide forbids copy-paste CLI commands
+    return (
+        f"# Detailed Guide: Configure {var_placeholder}\n\n"
+        f"## Overview\n"
+        f"Configure the target AWS resource `{var_placeholder}` in your active region. {extra}\n"
+        "You may complete this task using the AWS Management Console steps below or any equivalent AWS tool.\n\n"
+        "## Step-by-Step Guide (AWS Management Console)\n"
+        "1. Sign in to the **AWS Management Console** and open the target AWS service in your active region.\n"
+        f"2. Locate or create the resource named `{var_placeholder}` and apply the required configuration settings.\n"
+        "3. Click **Save** or **Create** and confirm the resource state is Active.\n\n"
+        "## Verify Before Submitting\n"
+        f"In the AWS Management Console, open `{var_placeholder}` and confirm all required attributes match before defeating a monster to trigger grading.\n"
+    )
+
+
 def _create_valid_task(task_dir: Path) -> None:
     task_dir.mkdir(parents=True, exist_ok=True)
     (task_dir / "__init__.py").write_text("", encoding="utf-8")
@@ -41,7 +62,10 @@ def _create_valid_task(task_dir: Path) -> None:
         "# SQS Queue Challenge\n\nProvision standard SQS queue `{{queue_name}}` with `60`s visibility timeout.\n",
         encoding="utf-8",
     )
-    (task_dir / "instruction.md").write_text("Create an SQS queue named {{queue_name}}.", encoding="utf-8")
+    (task_dir / "instruction.md").write_text(
+        _make_detailed_instruction("{{queue_name}}"),
+        encoding="utf-8",
+    )
     (task_dir / "concept.md").write_text("# Concept: Amazon SQS\nQueues decouple services.", encoding="utf-8")
     (task_dir / "session.json").write_text(
         json.dumps(
@@ -522,7 +546,7 @@ def test_validate_task_directory_rejects_cloudformation_only_instruction_and_all
 
     # Tool-agnostic instruction mentioning LabRole passes.
     (bad_task / "instruction.md").write_text(
-        "Create SQS queue {{queue_name}} using the AWS Console, CLI, SDK, or IaC and attach role LabRole.",
+        _make_detailed_instruction("{{queue_name}}", extra="Attach existing role LabRole."),
         encoding="utf-8",
     )
     ok_res = validate_task_directory(bad_task.name, bad_task)
@@ -532,7 +556,11 @@ def test_validate_task_directory_rejects_cloudformation_only_instruction_and_all
     cfn_task = tmp_path / "201_cloudformation_beginner"
     _create_valid_task(cfn_task)
     (cfn_task / "instruction.md").write_text(
-        "Deploy a CloudFormation stack creating queue {{queue_name}}.",
+        _make_detailed_instruction(
+            "{{queue_name}}",
+            service_cli="cloudformation deploy --stack-name",
+            extra="Deploy a CloudFormation stack creating queue {{queue_name}}.",
+        ),
         encoding="utf-8",
     )
     cfn_res = validate_task_directory(cfn_task.name, cfn_task)
@@ -676,7 +704,10 @@ def test_validate_task_directory_rejects_cfn_blocking_cleanup_omissions(tmp_path
         encoding="utf-8",
     )
     (t_s3 / "challenge.md").write_text("Enable versioning on bucket `{{bucket_name}}`.", encoding="utf-8")
-    (t_s3 / "instruction.md").write_text("Update bucket {{bucket_name}}.", encoding="utf-8")
+    (t_s3 / "instruction.md").write_text(
+        _make_detailed_instruction("{{bucket_name}}", service_cli="s3api put-bucket-versioning --bucket"),
+        encoding="utf-8",
+    )
     (t_s3 / "setup.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\n"
         "Resources:\n"
@@ -757,7 +788,11 @@ def test_validate_task_directory_rejects_cfn_blocking_cleanup_omissions(tmp_path
         ),
         encoding="utf-8",
     )
-    (t_ecr / "instruction.md").write_text("Fix ECR repo {{repo_name}}.", encoding="utf-8")
+    (t_ecr / "challenge.md").write_text("Fix ECR repo `{{repo_name}}`.", encoding="utf-8")
+    (t_ecr / "instruction.md").write_text(
+        _make_detailed_instruction("{{repo_name}}", service_cli="ecr put-image-tag-mutability --repository-name"),
+        encoding="utf-8",
+    )
     (t_ecr / "setup.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::ECR::Repository\n    Properties:\n      RepositoryName: '{{repo_name}}'\n      ImageTagMutability: MUTABLE\n",
         encoding="utf-8",
@@ -793,7 +828,11 @@ def test_validate_task_directory_rejects_cfn_blocking_cleanup_omissions(tmp_path
         ),
         encoding="utf-8",
     )
-    (t_sec / "instruction.md").write_text("Create secret {{secret_name}}.", encoding="utf-8")
+    (t_sec / "challenge.md").write_text("Create secret `{{secret_name}}`.", encoding="utf-8")
+    (t_sec / "instruction.md").write_text(
+        _make_detailed_instruction("{{secret_name}}", service_cli="secretsmanager create-secret --name"),
+        encoding="utf-8",
+    )
     (t_sec / "answer.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  S:\n    Type: AWS::SecretsManager::Secret\n    Properties:\n      Name: '{{secret_name}}'\n",
         encoding="utf-8",
@@ -1088,7 +1127,11 @@ def test_validate_task_directory_enforces_systemic_patterns_from_private_audit(t
         ),
         encoding="utf-8",
     )
-    (t10 / "instruction.md").write_text("Create Lambda {{lambda_function_name}} using LabRole.", encoding="utf-8")
+    (t10 / "challenge.md").write_text("Create Lambda `{{lambda_function_name}}` using LabRole.", encoding="utf-8")
+    (t10 / "instruction.md").write_text(
+        _make_detailed_instruction("{{lambda_function_name}}", service_cli="lambda create-function --function-name"),
+        encoding="utf-8",
+    )
     (t10 / "answer.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\n"
         "Parameters:\n  LabRoleArn:\n    Type: String\n"
@@ -1146,7 +1189,10 @@ def test_validate_task_directory_enforces_cfn_first_cleanup_ordering(tmp_path: P
         encoding="utf-8",
     )
     (t_sec / "challenge.md").write_text("Fix secret `{{secret_name}}` description.", encoding="utf-8")
-    (t_sec / "instruction.md").write_text("Modify secret {{secret_name}}.", encoding="utf-8")
+    (t_sec / "instruction.md").write_text(
+        _make_detailed_instruction("{{secret_name}}", service_cli="secretsmanager update-secret --secret-id"),
+        encoding="utf-8",
+    )
     (t_sec / "setup.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  S:\n    Type: AWS::SecretsManager::Secret\n    Properties:\n      Name: '{{secret_name}}'\n      Description: old\n",
         encoding="utf-8",
@@ -1217,7 +1263,10 @@ def test_validate_task_directory_enforces_cfn_first_cleanup_ordering(tmp_path: P
         encoding="utf-8",
     )
     (t_eb / "challenge.md").write_text("Enable EventBridge rule `{{rule_name}}`.", encoding="utf-8")
-    (t_eb / "instruction.md").write_text("Fix EventBridge rule {{rule_name}}.", encoding="utf-8")
+    (t_eb / "instruction.md").write_text(
+        _make_detailed_instruction("{{rule_name}}", service_cli="events enable-rule --name"),
+        encoding="utf-8",
+    )
     (t_eb / "setup.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::Events::Rule\n    Properties:\n      Name: '{{rule_name}}'\n      ScheduleExpression: 'rate(5 minutes)'\n      State: DISABLED\n",
         encoding="utf-8",
@@ -1351,3 +1400,104 @@ def test_validate_task_directory_validates_challenge_md_when_present(tmp_path: P
     assert res_missing.is_valid is False
     assert "Missing required files" in res_missing.reason
     assert "challenge.md" in res_missing.reason
+
+
+def test_validate_task_directory_rejects_thin_instruction_stubs_and_cli_commands(tmp_path: Path):
+    task_dir = tmp_path / "081_sqs_instruction_guide"
+    _create_valid_task(task_dir)
+
+    # Baseline Console-only detailed guide passes
+    res_ok = validate_task_directory(task_dir.name, task_dir)
+    assert res_ok.is_valid is True, res_ok.reason
+
+    # 1. Thin 1-paragraph stub fails
+    (task_dir / "instruction.md").write_text(
+        "Create SQS queue `{{queue_name}}` with visibility timeout 60 seconds.\n",
+        encoding="utf-8",
+    )
+    res_thin = validate_task_directory(task_dir.name, task_dir)
+    assert res_thin.is_valid is False
+    assert "too thin" in res_thin.reason
+
+    # 2. Missing numbered steps (1., 2., 3.) fails
+    (task_dir / "instruction.md").write_text(
+        "## Overview\n"
+        "Provision standard Amazon SQS queue `{{queue_name}}` with a 60-second visibility timeout in your active region.\n\n"
+        "## Step-by-Step Guide (AWS Management Console)\n"
+        "- Open Amazon SQS in the AWS Management Console.\n"
+        "- Create a Standard queue named `{{queue_name}}` with visibility timeout 60 seconds and save.\n\n"
+        "## Verify Before Submitting\n"
+        "Open Amazon SQS in the AWS Management Console and confirm `{{queue_name}}` is listed with visibility timeout 60 seconds.\n",
+        encoding="utf-8",
+    )
+    res_no_nums = validate_task_directory(task_dir.name, task_dir)
+    assert res_no_nums.is_valid is False
+    assert "numbered step-by-step" in res_no_nums.reason
+
+    # 3. Missing AWS Management Console marker fails
+    (task_dir / "instruction.md").write_text(
+        "## Overview\n"
+        "Provision standard Amazon SQS queue `{{queue_name}}` with a 60-second visibility timeout in your active region.\n\n"
+        "## Step-by-Step Guide\n"
+        "1. Navigate to Amazon SQS in your account and choose Create queue.\n"
+        "2. Select Standard queue, enter `{{queue_name}}`, and set visibility timeout to 60 seconds.\n"
+        "3. Submit the form and confirm the queue is ready for messages.\n\n"
+        "## Verify Before Submitting\n"
+        "Confirm `{{queue_name}}` exists and shows a 60-second visibility timeout before defeating a monster.\n",
+        encoding="utf-8",
+    )
+    res_no_console = validate_task_directory(task_dir.name, task_dir)
+    assert res_no_console.is_valid is False
+    assert "AWS Management Console" in res_no_console.reason
+
+    # 4. Copy-paste AWS CLI command fails (must be Console-only!)
+    (task_dir / "instruction.md").write_text(
+        _make_detailed_instruction("{{queue_name}}")
+        + "\n```bash\naws sqs create-queue --queue-name \"{{queue_name}}\" --attributes VisibilityTimeout=60\n```\n",
+        encoding="utf-8",
+    )
+    res_cli_cmd = validate_task_directory(task_dir.name, task_dir)
+    assert res_cli_cmd.is_valid is False
+    assert "must NOT include copy-paste AWS CLI commands" in res_cli_cmd.reason
+
+    # 5. Option B: AWS CLI section heading fails even without a command
+    (task_dir / "instruction.md").write_text(
+        _make_detailed_instruction("{{queue_name}}")
+        + "\n## Option B: AWS CLI\nUse the SQS create-queue command to create `{{queue_name}}`.\n",
+        encoding="utf-8",
+    )
+    res_cli_sec = validate_task_directory(task_dir.name, task_dir)
+    assert res_cli_sec.is_valid is False
+    assert "must NOT include an AWS CLI solution section" in res_cli_sec.reason
+
+    # 6. Missing Verify Before Submitting section fails
+    (task_dir / "instruction.md").write_text(
+        "## Overview\n"
+        "Provision standard Amazon SQS queue `{{queue_name}}` with a 60-second visibility timeout in your active region.\n\n"
+        "## Step-by-Step Guide (AWS Management Console)\n"
+        "1. Open Amazon SQS in the AWS Management Console.\n"
+        "2. Click **Create queue**, choose **Standard**, and set **Name** to `{{queue_name}}`.\n"
+        "3. Set **Visibility timeout** to `60` seconds and click **Create queue**.\n",
+        encoding="utf-8",
+    )
+    res_no_verify = validate_task_directory(task_dir.name, task_dir)
+    assert res_no_verify.is_valid is False
+    assert "Verify Before Submitting" in res_no_verify.reason
+
+    # 7. Undefined Jinja2 variable fails strict render
+    (task_dir / "instruction.md").write_text(
+        _make_detailed_instruction("{{queue_name}}") + "\nExtra ref: `{{nonexistent_var}}`.\n",
+        encoding="utf-8",
+    )
+    res_undef = validate_task_directory(task_dir.name, task_dir)
+    assert res_undef.is_valid is False
+    assert "Jinja2 render error" in res_undef.reason
+
+    # 8. Internal fixture leak (wrong_*) fails
+    (task_dir / "instruction.md").write_text(
+        _make_detailed_instruction("{{queue_name}}") + "\nAvoid `wrong_endpoint`.\n",
+        encoding="utf-8",
+    )
+    res_leak = validate_task_directory(task_dir.name, task_dir)
+    assert res_leak.is_valid is False
+    assert "wrong_endpoint" in res_leak.reason

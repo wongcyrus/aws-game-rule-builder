@@ -645,7 +645,16 @@ def test_validator_supports_json_input_get_and_catches_undefined_get_key(tmp_pat
     (tdir / "__init__.py").write_text("", encoding="utf-8")
     (tdir / "challenge.md").write_text("# Queue\nCreate SQS queue `{{queue_name}}`.\n", encoding="utf-8")
     (tdir / "instruction.md").write_text(
-        "# Detailed Guide\n\nStep 1: Open SQS console and create queue `{{queue_name}}` with default settings.\n",
+        "# Detailed Guide: Create SQS Queue\n\n"
+        "## Overview\n"
+        "Provision standard Amazon SQS queue `{{queue_name}}` with a 90-second visibility timeout.\n"
+        "You may follow the AWS Management Console steps below or use any equivalent AWS tool.\n\n"
+        "## Step-by-Step Guide (AWS Management Console)\n"
+        "1. Open **Amazon SQS** in the AWS Management Console.\n"
+        "2. Click **Create queue**, select **Standard**, and set **Name** to `{{queue_name}}`.\n"
+        "3. Set **Visibility timeout** to `90` seconds and click **Create queue**.\n\n"
+        "## Verify Before Submitting\n"
+        "Open `{{queue_name}}` in the **Amazon SQS** console and confirm **Visibility timeout** is `90 seconds`.\n",
         encoding="utf-8",
     )
     (tdir / "concept.md").write_text("Amazon SQS overview.", encoding="utf-8")
