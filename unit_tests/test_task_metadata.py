@@ -676,3 +676,21 @@ def test_workflow_runner_rejects_task_when_metadata_not_measured_or_write_fails(
     assert "Mandatory metadata.json validation failed" in memory.failed_ideas["Unmeasured SQS Task"]["reason"]
     assert not (paths.game_root / "220_unmeasured_sqs").exists()
     assert (paths.unsuccessful_game_root / "220_unmeasured_sqs").exists()
+
+
+def test_build_task_metadata_ignores_generic_diagnosis_heading_for_challenge_h1(tmp_path: Path):
+    task_dir = tmp_path / "215_vpc_subnet_nacl_debug_beginner"
+    task_dir.mkdir()
+    (task_dir / "session.json").write_text('{"vpc_name": "vpc-{{random_name()}}-123"}', encoding="utf-8")
+    (task_dir / "instruction.md").write_text(
+        "## Diagnosis\n\nInspect the NACL.\n\n## Step-by-Step Guide (AWS Management Console)\n\n1. Open VPC.\n",
+        encoding="utf-8",
+    )
+    (task_dir / "challenge.md").write_text(
+        "# Challenge: VPC Subnet NACL Debug Challenge\n\nFix NACL **{{nacl_name}}**.\n",
+        encoding="utf-8",
+    )
+
+    meta = build_task_metadata(task_dir)
+    assert meta["title"] == "VPC Subnet NACL Debug Challenge"
+    assert meta["provenance"]["title"] == "challenge_md"

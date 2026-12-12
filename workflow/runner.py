@@ -405,12 +405,34 @@ def _agent_model_id(agent: Any, role: str) -> str:
     return str(getattr(STRANDS_CONFIG, f"{role}_model_id", None) or STRANDS_CONFIG.model_id)
 
 
+_PYTEST_PHASE_FILE_RE = re.compile(r"\b(test_0[1-6]_[a-z_]+\.py)\b")
+_PYTEST_FAILED_STATUS_RE = re.compile(r"(?:^(?:FAILED|ERROR)\b|\b(?:FAILED|ERROR)(?:\s+\[[^\]]+\])?$)")
+_REASON_FAILED_PHASE_RE = re.compile(
+    r"\b(test_0[1-6]_[a-z_]+\.py)\b[^\n]{0,80}\b(?:failed|timed out|timeout|error)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_failed_test_phases(runtime_text: str) -> set[str]:
+    """Extract failing test phase filenames without matching PASSED lines."""
+    failed: set[str] = set()
+    for raw_line in runtime_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if _PYTEST_FAILED_STATUS_RE.search(line):
+            failed.update(_PYTEST_PHASE_FILE_RE.findall(line))
+        for match in _REASON_FAILED_PHASE_RE.finditer(line):
+            failed.add(match.group(1))
+    return failed
+
+
 def classify_failure_stage(
     validation: ValidationResult,
     test_res: TestResult,
     review: TaskFairnessReview | None = None,
 ) -> str:
-    """Classify the responsible failure stage ('instruction', 'cfn', 'check_test', or 'general')."""
+    """Classify the responsible failure stage ('instruction', 'cfn', 'check_test', 'cleanup', or 'general')."""
     if review is not None and not review.passed:
         return review.failure_stage
 
@@ -439,9 +461,18 @@ def classify_failure_stage(
     runtime_text = f"{test_res.reason}\n{test_res.raw_output}"
     if "falsely PASSED on wrong_answer.cfn.yaml" in runtime_text:
         return "check_test"
-    if any(
-        tok in runtime_text
-        for tok in ("test_06_cleanup.py", "DELETE_FAILED", "BucketNotEmpty", "RepositoryNotEmptyException")
+
+    failed_phases = _extract_failed_test_phases(runtime_text)
+    if failed_phases & {"test_01_setup.py", "test_02_ready.py", "test_03_answer.py"}:
+        return "cfn"
+    if failed_phases & {"test_04_challenge.py", "test_05_check.py"}:
+        return "check_test"
+    if "test_06_cleanup.py" in failed_phases or (
+        not failed_phases
+        and any(
+            tok in runtime_text
+            for tok in ("DELETE_FAILED", "BucketNotEmpty", "RepositoryNotEmptyException")
+        )
     ):
         return "cleanup"
     if any(

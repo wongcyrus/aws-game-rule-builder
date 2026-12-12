@@ -30,6 +30,7 @@ PROVENANCE_RANK: dict[str, int] = {
     "trace_log": 3,
     "cfn_fingerprint": 3,
     "instruction_md": 3,
+    "challenge_md": 3,
     "live_pytest_junit": 4,
     "manual": 5,
 }
@@ -234,15 +235,66 @@ def _is_setup_empty(task_dir: Path) -> bool:
     return not bool(re.search(r"(?m)^\s+Type:\s*AWS::", raw))
 
 
+_GENERIC_SECTION_HEADINGS: frozenset[str] = frozenset(
+    {
+        "diagnosis",
+        "overview",
+        "step-by-step guide",
+        "step-by-step guide (aws management console)",
+        "verify before submitting",
+        "background",
+        "scenario",
+        "requirements",
+        "success criteria",
+    }
+)
+
+
+def _extract_headings_from_markdown(
+    md_path: Path, *, strip_challenge_prefix: bool = False
+) -> tuple[str | None, str | None]:
+    """Return ``(first_non_generic_h1, first_non_generic_h2_plus)`` from a markdown file."""
+    if not md_path.exists():
+        return None, None
+    first_h1: str | None = None
+    first_sub: str | None = None
+    in_fence = False
+    for raw_line in md_path.read_text(encoding="utf-8").splitlines():
+        stripped = raw_line.strip()
+        if stripped.startswith("```"):
+            in_fence = not in_fence
+            continue
+        if in_fence or not stripped.startswith("#"):
+            continue
+        level = len(stripped) - len(stripped.lstrip("#"))
+        title = stripped[level:].strip()
+        if strip_challenge_prefix:
+            title = re.sub(r"^challenge\s*:\s*", "", title, flags=re.IGNORECASE).strip()
+        if not title or title.lower() in _GENERIC_SECTION_HEADINGS:
+            continue
+        if level == 1 and first_h1 is None:
+            first_h1 = title
+        elif level >= 2 and first_sub is None:
+            first_sub = title
+        if first_h1 is not None:
+            break
+    return first_h1, first_sub
+
+
 def _extract_instruction_title(task_dir: Path, fallback: str) -> tuple[str, str]:
-    inst_path = task_dir / "instruction.md"
-    if inst_path.exists():
-        for line in inst_path.read_text(encoding="utf-8").splitlines():
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                title = stripped.lstrip("#").strip()
-                if title:
-                    return title, "instruction_md"
+    """Extract a meaningful task title from instruction.md or challenge.md headings."""
+    inst_h1, inst_sub = _extract_headings_from_markdown(task_dir / "instruction.md")
+    if inst_h1:
+        return inst_h1, "instruction_md"
+    chal_h1, chal_sub = _extract_headings_from_markdown(
+        task_dir / "challenge.md", strip_challenge_prefix=True
+    )
+    if chal_h1:
+        return chal_h1, "challenge_md"
+    if inst_sub:
+        return inst_sub, "instruction_md"
+    if chal_sub:
+        return chal_sub, "challenge_md"
     return fallback, "default"
 
 

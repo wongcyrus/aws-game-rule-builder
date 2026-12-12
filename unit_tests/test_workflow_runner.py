@@ -396,3 +396,43 @@ def test_run_single_task_workflow_extracts_live_phase_estimates_from_junit(
     assert res.live_verification["check_seconds_estimate"] == 5  # 2.1 + 3.2 = 5.3 -> 5
     assert res.live_verification["check_fail_seconds_estimate"] == 4  # max(2.4, 3.6) -> 4
     assert res.live_verification["cleanup_seconds_estimate"] == 12  # max(12.2, 9.4, 9.6) -> 12
+
+
+def test_classify_failure_stage_ignores_passing_cleanup_line():
+    valid = ValidationResult(is_valid=True, reason="ok", task_id="t1", task_directory="/tmp/t1")
+
+    res_answer_fail = TestResult(
+        is_valid=False,
+        reason="pytest failed",
+        task_id="t1",
+        task_directory="/tmp/t1",
+        raw_output=(
+            "tests/game01/t1/test_03_answer.py::test_answer FAILED [ 60%]\n"
+            "tests/game01/t1/test_06_cleanup.py::test_cleanup PASSED [100%]\n"
+        ),
+    )
+    assert runner.classify_failure_stage(valid, res_answer_fail) == "cfn"
+
+    res_challenge_fail = TestResult(
+        is_valid=False,
+        reason="pytest failed",
+        task_id="t1",
+        task_directory="/tmp/t1",
+        raw_output=(
+            "FAILED tests/game01/t1/test_04_challenge.py::test_challenge - AssertionError\n"
+            "tests/game01/t1/test_06_cleanup.py::test_cleanup PASSED [100%]\n"
+        ),
+    )
+    assert runner.classify_failure_stage(valid, res_challenge_fail) == "check_test"
+
+    res_cleanup_fail = TestResult(
+        is_valid=False,
+        reason="pytest failed",
+        task_id="t1",
+        task_directory="/tmp/t1",
+        raw_output=(
+            "tests/game01/t1/test_03_answer.py::test_answer PASSED [ 60%]\n"
+            "FAILED tests/game01/t1/test_06_cleanup.py::test_cleanup - AssertionError\n"
+        ),
+    )
+    assert runner.classify_failure_stage(valid, res_cleanup_fail) == "cleanup"
