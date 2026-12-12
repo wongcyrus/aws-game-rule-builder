@@ -85,6 +85,8 @@ def test_strands_agent_factories_create_agents():
     assert "copy-paste AWS CLI" in reviewer.system_prompt
     assert "AWS Knowledge MCP" in gen.system_prompt
     assert "AWS Knowledge MCP" in fixer.system_prompt
+    assert "describe_network_acls()" in gen.system_prompt
+    assert "tag:Name" in gen.system_prompt
     assert "test_06_cleanup.py" in reviewer.system_prompt
 
     knowledge_client = create_aws_knowledge_mcp_client(AWS_KNOWLEDGE_MCP_URL)

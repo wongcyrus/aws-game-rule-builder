@@ -492,7 +492,14 @@ def test_run_workflow_cleans_up_and_marks_interrupted_on_keyboard_interrupt(
     monkeypatch.setattr(runner, "run_single_task_workflow", fake_single_task)
 
     with pytest.raises(KeyboardInterrupt):
-        asyncio.run(runner.run_workflow(runner.WorkflowRuntimeConfig(iterations=1)))
+        asyncio.run(
+            runner.run_workflow(
+                runner.WorkflowRuntimeConfig(
+                    iterations=1,
+                    stop_file=str(tmp_path / ".workflow-stop"),
+                )
+            )
+        )
 
     assert cleanup_called["n"] == 1
     assert not (paths.game_root / "055_sqs_interrupt").exists()

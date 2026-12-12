@@ -1501,3 +1501,60 @@ def test_validate_task_directory_rejects_thin_instruction_stubs_and_cli_commands
     res_leak = validate_task_directory(task_dir.name, task_dir)
     assert res_leak.is_valid is False
     assert "wrong_endpoint" in res_leak.reason
+
+
+def test_validate_task_directory_rejects_session_self_references_and_nacl_int_protocol(tmp_path: Path):
+    task_dir = tmp_path / "212_vpc_nacl_check"
+    _create_valid_task(task_dir)
+
+    # 1. Self-referencing placeholder in session.json (e.g. AWS-generated subnet ID) fails at $0
+    session = json.loads((task_dir / "session.json").read_text(encoding="utf-8"))
+    session["public_subnet_id"] = "{{public_subnet_id}}"
+    (task_dir / "session.json").write_text(json.dumps(session), encoding="utf-8")
+    res_self = validate_task_directory(task_dir.name, task_dir)
+    assert res_self.is_valid is False
+    assert "StrictUndefined" in res_self.reason
+    assert "public_subnet_id" in res_self.reason
+    assert "self-referencing" in res_self.reason
+
+    # 2. Cross-key or undefined variable inside session.json fails at $0
+    session.pop("public_subnet_id")
+    session["alias_queue"] = "{{queue_name}}"
+    (task_dir / "session.json").write_text(json.dumps(session), encoding="utf-8")
+    res_cross = validate_task_directory(task_dir.name, task_dir)
+    assert res_cross.is_valid is False
+    assert "StrictUndefined" in res_cross.reason
+    assert "alias_queue" in res_cross.reason
+
+    # 3. Valid runtime session helpers (student_id, base64_encode, aws_region) pass cleanly
+    session.pop("alias_queue")
+    session["queue_name"] = "aws-game-{{student_id()}}-{{random_name()}}-{{random_number(100,999)}}"
+    (task_dir / "session.json").write_text(json.dumps(session), encoding="utf-8")
+    res_valid_helpers = validate_task_directory(task_dir.name, task_dir)
+    assert res_valid_helpers.is_valid is True, res_valid_helpers.reason
+
+    # 4. NACL Entry['Protocol'] compared against integer 6 in test_05_check.py fails at $0
+    (task_dir / "test_05_check.py").write_text(
+        "import boto3\n"
+        "def test_check(json_input):\n"
+        "    ec2 = boto3.client('ec2', region_name=json_input['aws_region'])\n"
+        "    acls = ec2.describe_network_acls(Filters=[{'Name': 'tag:Name', 'Values': [json_input['queue_name']]}])['NetworkAcls']\n"
+        "    assert any(e['Protocol'] == 6 for a in acls for e in a['Entries'])\n",
+        encoding="utf-8",
+    )
+    res_nacl_int = validate_task_directory(task_dir.name, task_dir)
+    assert res_nacl_int.is_valid is False
+    assert "describe_network_acls" in res_nacl_int.reason
+    assert "'6'" in res_nacl_int.reason
+
+    # Comparing Protocol against string '6' passes
+    (task_dir / "test_05_check.py").write_text(
+        "import boto3\n"
+        "def test_check(json_input):\n"
+        "    ec2 = boto3.client('ec2', region_name=json_input['aws_region'])\n"
+        "    acls = ec2.describe_network_acls(Filters=[{'Name': 'tag:Name', 'Values': [json_input['queue_name']]}])['NetworkAcls']\n"
+        "    assert any(e['Protocol'] == '6' for a in acls for e in a['Entries'])\n",
+        encoding="utf-8",
+    )
+    res_nacl_str = validate_task_directory(task_dir.name, task_dir)
+    assert res_nacl_str.is_valid is True, res_nacl_str.reason

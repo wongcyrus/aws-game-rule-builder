@@ -1,5 +1,6 @@
 """Pure-Python validator for stateful Python + CloudFormation AWS game tasks."""
 import ast
+import base64
 import difflib
 import json
 import re
@@ -729,6 +730,65 @@ def _has_numeric_or_unique_entropy(template_str: str) -> bool:
             for tok in ("random_number", "uuid", "hex", "random_int", "student_id")
         )
     return True
+
+
+def _validate_session_jinja_rendering(session_data: dict[str, Any]) -> list[str]:
+    """Render every string value in session.json with StrictUndefined using only real session helpers.
+
+    Catches self-referencing placeholders (e.g. ``"public_subnet_id": "{{public_subnet_id}}"``),
+    cross-key references inside session.json, undefined helpers, and leftover braces at $0.
+    """
+    errors: list[str] = []
+    strict_env = Environment(undefined=StrictUndefined)
+
+    def _dummy_random_name() -> str:
+        return "sample-name-123"
+
+    def _dummy_random_number(min_val: int, max_val: int) -> int:
+        lo, hi = int(min_val), int(max_val)
+        if lo > hi:
+            raise ValueError(f"random_number min ({lo}) > max ({hi})")
+        return lo
+
+    def _dummy_student_id() -> str:
+        return "std01"
+
+    def _dummy_base64_encode(value: Any) -> str:
+        return base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+
+    helpers: dict[str, Any] = {
+        "random_name": _dummy_random_name,
+        "random_number": _dummy_random_number,
+        "student_id": _dummy_student_id,
+        "base64_encode": _dummy_base64_encode,
+        "account_id": "123456789012",
+        "aws_region": "us-east-1",
+        "lab_role_arn": "arn:aws:iam::123456789012:role/LabRole",
+    }
+
+    for key, val in session_data.items():
+        key_str = str(key)
+        if key_str.startswith("$") or not isinstance(val, str):
+            continue
+        try:
+            rendered = strict_env.from_string(val).render(**helpers)
+        except Exception as exc:
+            hint = ""
+            if key_str in val:
+                hint = (
+                    " (self-referencing placeholder — NEVER put AWS-generated IDs like "
+                    "vpc_id/subnet_id/nacl_id/sg_id in session.json; store randomized "
+                    "tag:Name strings like vpc_name/subnet_name/nacl_name instead)"
+                )
+            errors.append(
+                f"session.json key '{key_str}' failed Jinja2 StrictUndefined render: {exc}{hint}"
+            )
+            continue
+        if "{{" in rendered or "}}" in rendered:
+            errors.append(
+                f"session.json key '{key_str}' leaves unrendered Jinja braces ('{{{{' or '}}}}') after rendering"
+            )
+    return errors
 
 
 def _validate_session_randomization(
@@ -1643,6 +1703,16 @@ def _validate_test_05_check(check_path: Path, session_keys: set[str]) -> list[st
         errors.append(
             "test_05_check.py must verify actual AWS service resources directly, not only CloudFormation stack status"
         )
+    if "describe_network_acls" in source:
+        proto_int_match = re.search(
+            r"""(?:(?:\[\s*['"]Protocol['"]\s*\])|(?:\.get\(\s*['"]Protocol['"][^)]*\)))\s*[!=]=\s*(?:-1|\d+)\b""",
+            source,
+        )
+        if proto_int_match:
+            errors.append(
+                f"test_05_check.py compares NACL Entry['Protocol'] to an integer ({proto_int_match.group(0)}); "
+                "EC2 describe_network_acls() returns Protocol as a string ('6' for TCP, '17' for UDP, '-1' for All)"
+            )
     check_task_lower = check_path.parent.name.lower()
     if "cloudformation" not in check_task_lower and "cfn" not in check_task_lower and "answer_stack_name" in source:
         errors.append(
@@ -1736,6 +1806,7 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
         _validate_portability(session_path, session_raw, check_region=True, check_aws_ids=True)
     )
     errors.extend(_validate_no_cross_task_references(session_path, session_raw, task_dir.name))
+    errors.extend(_validate_session_jinja_rendering(session_data))
     errors.extend(_validate_session_randomization(session_data, cfn_name_vars))
 
     errors.extend(

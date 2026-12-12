@@ -58,6 +58,13 @@ _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
         "setup.cfn.yaml, poll readiness in test_02_ready.py, set \"answer_mode\": \"update_setup\" in session.json, "
         "and use optional test_04_challenge.py (live trigger) before test_05_check.py.",
     ),
+    (
+        "vpc",
+        "VPC/Subnet/RouteTable/NACL/IGW/SG IDs are AWS-generated at deploy time: NEVER put self-referencing *_id "
+        "placeholders in session.json; store randomized tag:Name strings (vpc_name, public_subnet_name, nacl_name, sg_name) "
+        "and look them up via ec2.describe_* Filters=[{'Name': 'tag:Name', 'Values': [...]}]. "
+        "In describe_network_acls(), Entry['Protocol'] is ALWAYS a string ('6' TCP, '17' UDP, '-1' All), NEVER integer 6.",
+    ),
 )
 
 
@@ -184,6 +191,19 @@ def distill_lessons_from_failure(
                 "independence",
                 "Parameterize every AWS physical resource name via randomized session.json {{variables}} "
                 "({{random_name()}}/{{random_number(...)}}) with zero hardcoded names or cross-task references.",
+            )
+        )
+    if (
+        "self-referencing" in combined.lower()
+        or "describe_network_acls" in combined
+        or ("strictundefined" in combined.lower() and "session.json" in combined.lower())
+    ):
+        extracted.append(
+            (
+                "vpc",
+                "NEVER put self-referencing *_id placeholders in session.json; store randomized tag:Name strings "
+                "and look up VPC/Subnet/NACL/SG via ec2.describe_* tag:Name filters. "
+                "In describe_network_acls(), Entry['Protocol'] is a string ('6', '17', '-1'), never an int.",
             )
         )
     return extracted
