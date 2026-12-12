@@ -1778,3 +1778,65 @@ def test_validate_cfn_and_task_reject_sg_dash_groupname_and_duplicate_nacl_entry
     )
     nacl_ok_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
     assert nacl_ok_res["is_valid"] is True, nacl_ok_res["errors"]
+
+
+def test_validate_task_directory_rejects_direct_cidrip_on_sg_ip_permissions(tmp_path: Path):
+    task_dir = tmp_path / "217_vpc_sg_ipranges"
+    _create_valid_task(task_dir)
+
+    # 1. Direct rule.get('CidrIp') on IpPermissionsEgress item fails at $0
+    (task_dir / "test_05_check.py").write_text(
+        "import boto3\n"
+        "def test_check(json_input):\n"
+        "    ec2 = boto3.client('ec2', region_name=json_input['aws_region'])\n"
+        "    sg = ec2.describe_security_groups(Filters=[{'Name': 'tag:Name', 'Values': [json_input['queue_name']]}])['SecurityGroups'][0]\n"
+        "    for rule in sg.get('IpPermissionsEgress', []):\n"
+        "        assert rule.get('CidrIp') != '0.0.0.0/0'\n",
+        encoding="utf-8",
+    )
+    res_for_bad = validate_task_directory(task_dir.name, task_dir)
+    assert res_for_bad.is_valid is False
+    assert "IpRanges" in res_for_bad.reason
+    assert "CidrIp" in res_for_bad.reason
+
+    # 2. Generator comprehension perm['CidrIp'] on assigned IpPermissions list fails at $0
+    (task_dir / "test_05_check.py").write_text(
+        "import boto3\n"
+        "def test_check(json_input):\n"
+        "    ec2 = boto3.client('ec2', region_name=json_input['aws_region'])\n"
+        "    sg = ec2.describe_security_groups(Filters=[{'Name': 'tag:Name', 'Values': [json_input['queue_name']]}])['SecurityGroups'][0]\n"
+        "    egress = sg.get('IpPermissionsEgress', [])\n"
+        "    assert not any(p['CidrIp'] == '0.0.0.0/0' for p in egress)\n",
+        encoding="utf-8",
+    )
+    res_comp_bad = validate_task_directory(task_dir.name, task_dir)
+    assert res_comp_bad.is_valid is False
+    assert "IpRanges" in res_comp_bad.reason
+
+    # 3. Helper indirection accessing CidrIp without IpRanges fails at $0
+    (task_dir / "test_05_check.py").write_text(
+        "import boto3\n"
+        "def _is_open(perm):\n"
+        "    return perm.get('CidrIp') == '0.0.0.0/0'\n"
+        "def test_check(json_input):\n"
+        "    ec2 = boto3.client('ec2', region_name=json_input['aws_region'])\n"
+        "    sg = ec2.describe_security_groups(Filters=[{'Name': 'tag:Name', 'Values': [json_input['queue_name']]}])['SecurityGroups'][0]\n"
+        "    assert not any(_is_open(p) for p in sg['IpPermissionsEgress'])\n",
+        encoding="utf-8",
+    )
+    res_helper_bad = validate_task_directory(task_dir.name, task_dir)
+    assert res_helper_bad.is_valid is False
+    assert "IpRanges" in res_helper_bad.reason
+
+    # 4. Proper iteration via perm.get('IpRanges', []) -> r.get('CidrIp') passes cleanly!
+    (task_dir / "test_05_check.py").write_text(
+        "import boto3\n"
+        "def test_check(json_input):\n"
+        "    ec2 = boto3.client('ec2', region_name=json_input['aws_region'])\n"
+        "    sg = ec2.describe_security_groups(Filters=[{'Name': 'tag:Name', 'Values': [json_input['queue_name']]}])['SecurityGroups'][0]\n"
+        "    cidrs = [r.get('CidrIp') for perm in sg.get('IpPermissionsEgress', []) for r in perm.get('IpRanges', [])]\n"
+        "    assert '0.0.0.0/0' not in cidrs\n",
+        encoding="utf-8",
+    )
+    res_ok = validate_task_directory(task_dir.name, task_dir)
+    assert res_ok.is_valid is True, res_ok.reason

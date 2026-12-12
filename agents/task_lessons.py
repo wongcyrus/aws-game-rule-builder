@@ -64,8 +64,10 @@ _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
         "AWS::EC2::NatGateway or AWS::EC2::EIP; build fast pure VPC control-plane labs (VPC, Subnet, IGW, RouteTable, "
         "NACL, SecurityGroup, Gateway VPCEndpoint) verified via ec2.describe_* tag:Name filters (never self-referencing "
         "*_id placeholders in session.json). SecurityGroup GroupName MUST NEVER start with 'sg-' (use 'app-sg-'/'web-sg-'); "
+        "in describe_security_groups(), read CIDRs from perm.get('IpRanges', []) via r.get('CidrIp') (NEVER perm.get('CidrIp')); "
         "every NetworkAclEntry MUST explicitly set Egress: false/true with unique (RuleNumber, Egress); in "
-        "describe_network_acls(), Entry['Protocol'] is ALWAYS a string ('6' TCP, '17' UDP, '-1' All), NEVER integer 6.",
+        "describe_network_acls(), Entry['Protocol'] is ALWAYS a string ('6' TCP, '17' UDP, '-1' All), NEVER integer 6; "
+        "NEVER emit if __name__ == '__main__' sample blocks in test_*.py.",
     ),
 )
 
@@ -198,6 +200,8 @@ def distill_lessons_from_failure(
     if (
         "self-referencing" in combined.lower()
         or "describe_network_acls" in combined
+        or "describe_security_groups" in combined
+        or "ipranges" in combined.lower()
         or "vpcconfig" in combined.lower()
         or "natgateway" in combined.lower()
         or "timed out deleting stack" in combined.lower()
@@ -209,9 +213,11 @@ def distill_lessons_from_failure(
             (
                 "vpc",
                 "NEVER put VpcConfig on AWS::Lambda::Function or provision AWS::EC2::NatGateway/AWS::EC2::EIP; "
-                "SecurityGroup GroupName must never start with 'sg-' (use 'app-sg-'/'web-sg-'); every NetworkAclEntry "
+                "SecurityGroup GroupName must never start with 'sg-' (use 'app-sg-'/'web-sg-'); in describe_security_groups(), "
+                "read CIDRs via perm.get('IpRanges', []) -> r.get('CidrIp') (never perm.get('CidrIp')); every NetworkAclEntry "
                 "must explicitly set Egress: false/true without duplicate (RuleNumber, Egress); store randomized tag:Name "
-                "strings (no self-referencing *_id in session.json) and compare NACL Entry['Protocol'] as strings ('6', '17', '-1').",
+                "strings (no self-referencing *_id in session.json), compare NACL Entry['Protocol'] as strings ('6', '17', '-1'), "
+                "and never emit if __name__ == '__main__' sample blocks in test_*.py.",
             )
         )
     return extracted

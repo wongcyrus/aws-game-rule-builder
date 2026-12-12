@@ -90,6 +90,8 @@ def test_strands_agent_factories_create_agents():
     assert "VpcConfig" in gen.system_prompt
     assert "AWS::EC2::NatGateway" in gen.system_prompt
     assert "GroupName" in gen.system_prompt and "Egress: true" in gen.system_prompt
+    assert 'perm.get("IpRanges", [])' in gen.system_prompt
+    assert 'if __name__ == "__main__":' in gen.system_prompt
     assert "VpcConfig" in fixer.system_prompt
     assert "VpcConfig" in idea.system_prompt
     assert "test_06_cleanup.py" in reviewer.system_prompt

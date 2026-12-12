@@ -1765,6 +1765,162 @@ def validate_task_local(task_directory: str) -> dict[str, Any]:
     }
 
 
+def _extract_dict_key_lookup(node: ast.AST) -> tuple[ast.AST, str] | None:
+    """Return (receiver, key) if node is `recv['key']` or `recv.get('key', ...)`."""
+    if isinstance(node, ast.Subscript):
+        if isinstance(node.slice, ast.Constant) and isinstance(node.slice.value, str):
+            return node.value, node.slice.value
+    elif isinstance(node, ast.Call):
+        if (
+            isinstance(node.func, ast.Attribute)
+            and node.func.attr == "get"
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+        ):
+            return node.func.value, node.args[0].value
+    return None
+
+
+def _validate_ec2_sg_cidrip_usage(py_path: Path) -> list[str]:
+    """Catch direct `perm['CidrIp']` / `perm.get('CidrIp')` on EC2 IpPermissions items.
+
+    In `ec2.describe_security_groups()`, CIDRs live inside `perm.get('IpRanges', [])`
+    items (`r.get('CidrIp')`), NOT directly on `IpPermissions` / `IpPermissionsEgress` dicts.
+    """
+    source = py_path.read_text(encoding="utf-8")
+    if "describe_security_groups" not in source or "CidrIp" not in source:
+        return []
+    try:
+        tree = ast.parse(source, filename=str(py_path))
+    except SyntaxError:
+        return []
+
+    perm_keys = frozenset({"IpPermissions", "IpPermissionsEgress"})
+    errors: list[str] = []
+    any_cidrip_dict_lookup = False
+
+    def _is_perm_list_expr(expr: ast.AST, perm_list_vars: set[str]) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in perm_list_vars:
+            return True
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return _is_perm_list_expr(expr.left, perm_list_vars) or _is_perm_list_expr(
+                expr.right, perm_list_vars
+            )
+        lookup = _extract_dict_key_lookup(expr)
+        return lookup is not None and lookup[1] in perm_keys
+
+    def _is_perm_item_expr(
+        expr: ast.AST, perm_list_vars: set[str], perm_item_vars: set[str]
+    ) -> bool:
+        if isinstance(expr, ast.Name) and expr.id in perm_item_vars:
+            return True
+        if isinstance(expr, ast.Subscript) and _is_perm_list_expr(expr.value, perm_list_vars):
+            return True
+        return False
+
+    def _target_names(target: ast.AST) -> set[str]:
+        return {n.id for n in ast.walk(target) if isinstance(n, ast.Name)}
+
+    def _walk(node: ast.AST, perm_list_vars: set[str], perm_item_vars: set[str]) -> None:
+        nonlocal any_cidrip_dict_lookup
+        if errors:
+            return
+
+        lookup = _extract_dict_key_lookup(node)
+        if lookup is not None and lookup[1] == "CidrIp":
+            any_cidrip_dict_lookup = True
+            if _is_perm_item_expr(lookup[0], perm_list_vars, perm_item_vars):
+                errors.append(
+                    f"{py_path.name} reads 'CidrIp' directly on an EC2 IpPermissions/IpPermissionsEgress item; "
+                    "in ec2.describe_security_groups(), CIDRs live inside perm.get('IpRanges', []) "
+                    "via r.get('CidrIp'), NOT perm.get('CidrIp')"
+                )
+                return
+
+        if isinstance(node, ast.Assign):
+            _walk(node.value, perm_list_vars, perm_item_vars)
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    if _is_perm_list_expr(node.value, perm_list_vars):
+                        perm_list_vars.add(tgt.id)
+                        perm_item_vars.discard(tgt.id)
+                    elif _is_perm_item_expr(node.value, perm_list_vars, perm_item_vars):
+                        perm_item_vars.add(tgt.id)
+                        perm_list_vars.discard(tgt.id)
+                    else:
+                        perm_list_vars.discard(tgt.id)
+                        perm_item_vars.discard(tgt.id)
+            return
+
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            _walk(node.value, perm_list_vars, perm_item_vars)
+            if isinstance(node.target, ast.Name):
+                if _is_perm_list_expr(node.value, perm_list_vars):
+                    perm_list_vars.add(node.target.id)
+                    perm_item_vars.discard(node.target.id)
+                elif _is_perm_item_expr(node.value, perm_list_vars, perm_item_vars):
+                    perm_item_vars.add(node.target.id)
+                    perm_list_vars.discard(node.target.id)
+                else:
+                    perm_list_vars.discard(node.target.id)
+                    perm_item_vars.discard(node.target.id)
+            return
+
+        if isinstance(node, ast.For):
+            _walk(node.iter, perm_list_vars, perm_item_vars)
+            body_lists = set(perm_list_vars)
+            body_items = set(perm_item_vars)
+            bound = _target_names(node.target)
+            body_lists -= bound
+            body_items -= bound
+            if isinstance(node.target, ast.Name) and _is_perm_list_expr(node.iter, perm_list_vars):
+                body_items.add(node.target.id)
+            for stmt in node.body:
+                _walk(stmt, body_lists, body_items)
+            for stmt in node.orelse:
+                _walk(stmt, set(perm_list_vars), set(perm_item_vars))
+            return
+
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.GeneratorExp, ast.DictComp)):
+            comp_lists = set(perm_list_vars)
+            comp_items = set(perm_item_vars)
+            for gen in node.generators:
+                _walk(gen.iter, comp_lists, comp_items)
+                bound = _target_names(gen.target)
+                comp_lists -= bound
+                comp_items -= bound
+                if isinstance(gen.target, ast.Name) and _is_perm_list_expr(gen.iter, comp_lists):
+                    comp_items.add(gen.target.id)
+                for cond in gen.ifs:
+                    _walk(cond, comp_lists, comp_items)
+            if isinstance(node, ast.DictComp):
+                _walk(node.key, comp_lists, comp_items)
+                _walk(node.value, comp_lists, comp_items)
+            else:
+                _walk(node.elt, comp_lists, comp_items)
+            return
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_lists: set[str] = set()
+            fn_items: set[str] = set()
+            for stmt in node.body:
+                _walk(stmt, fn_lists, fn_items)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _walk(child, perm_list_vars, perm_item_vars)
+
+    _walk(tree, set(), set())
+
+    if not errors and any_cidrip_dict_lookup and "IpRanges" not in source:
+        errors.append(
+            f"{py_path.name} accesses 'CidrIp' alongside ec2.describe_security_groups() without referencing 'IpRanges'; "
+            "CIDRs live inside perm.get('IpRanges', []) via r.get('CidrIp'), NOT directly on perm"
+        )
+    return errors
+
+
 def _validate_test_05_check(check_path: Path, session_keys: set[str]) -> list[str]:
     source = check_path.read_text(encoding="utf-8")
     errors: list[str] = []
@@ -1925,6 +2081,7 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
         if py_file.name.startswith("test_"):
             errors.extend(_validate_no_hardcoded_resource_names_in_python(py_file))
             errors.extend(_validate_botocore_exceptions_and_paginators(py_file))
+            errors.extend(_validate_ec2_sg_cidrip_usage(py_file))
 
     errors.extend(_validate_test_05_check(task_dir / "test_05_check.py", session_keys))
     errors.extend(_validate_pagination_usage(task_dir / "test_05_check.py"))
