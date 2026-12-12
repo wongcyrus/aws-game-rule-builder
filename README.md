@@ -146,4 +146,4 @@ tail -f ../aws-game-rule-private/reports/trace_events.jsonl
 .venv/bin/python scripts/bedrock_cost_report.py --days 7
 ```
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed pipeline architecture and [docs/ADR_STRANDS_HARNESS_VS_SDK.md](docs/ADR_STRANDS_HARNESS_VS_SDK.md) for why the Python workflow uses `strands.Agent` + `ContextOffloader` instead of `strands-harness` (`create_harness()`).
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed pipeline architecture, [docs/ADR_STRANDS_HARNESS_VS_SDK.md](docs/ADR_STRANDS_HARNESS_VS_SDK.md) for why the Python workflow uses `strands.Agent` + `ContextOffloader` instead of `strands-harness` (`create_harness()`), and [docs/AWS_ACADEMY_CONSTRAINTS_AND_MIGRATION.md](docs/AWS_ACADEMY_CONSTRAINTS_AND_MIGRATION.md) for the complete inventory of AWS Academy Learner Lab assumptions and the roadmap for migrating to standard or sandbox AWS accounts.
