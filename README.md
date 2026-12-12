@@ -29,6 +29,9 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 
 - **Official AWS Documentation Grounding (`agents/mcp_tools.py`)**:
   - When `ENABLE_AWS_KNOWLEDGE_MCP=true` (default), Generator and Fixer load `aws___search_documentation` and `aws___read_documentation` from `https://knowledge-mcp.global.api.aws` via Streamable HTTP MCP and use Strands `ContextOffloader` (`max_result_tokens=2500`, `preview_tokens=1000`) to prevent large doc reads from bloating agent context.
+- **Portable Hybrid Strands `AgentSkills` (`agents/skill_loader.py`, `skills/`, `scripts/sync_aws_skills.py`)**:
+  - When `ENABLE_AGENT_SKILLS=true` (default), `AwsTaskGeneratorAgent` and `AwsTaskFixerAgent` attach Strands `AgentSkills` plus a traversal-safe `read_skill_reference(skill_name, relative_path)` tool to progressively load curated playbooks (`skills/aws-game-cfn`, `skills/aws-game-vpc`) alongside non-conflicting official AWS skills (`aws-sdk-python-usage`, `aws-serverless`, `aws-storage`, `aws-messaging-and-streaming`, `aws-database`, `aws-compute`, `aws-observability`, `aws-auth`, `aws-security`) while excluding conflicting generic CFN/networking defaults (`aws-cloudformation`, `aws-networking`).
+  - Auto-discovers official skills portably across `AWS_SKILLS_DIRS`, `.aws-skills/`, and user-home tool directories (`~/.gemini/config/skills`, `~/.claude/skills`, `~/.kiro/skills`, `~/.agents/skills`, `~/.agent/skills`). On a brand-new machine with zero external skills installed, run `.venv/bin/python scripts/sync_aws_skills.py` to download the curated official skills into gitignored `.aws-skills/` using Python stdlib only.
 - **Isolated Fairness & Contract Reviewer (`agents/aws_task_reviewer_agent.py`)**:
   - When `ENABLE_FAIRNESS_REVIEW=true` (default), `TaskFairnessReviewerAgent` runs read-only before AWS CloudFormation deployment to verify `instruction.md`, CFN templates, and `test_05_check.py` match (`undocumented_assertions`, `untested_requirements`, `student_solvable_via_console`, no hallucinated external ARNs). Rejections short-circuit expensive AWS deploy time and route targeted feedback (`instruction`, `cfn`, `check_test`) to the Fixer.
 - **Live Strands OpenTelemetry, Real-Time Progress Stream & Cost Accounting (`workflow/telemetry.py`, `scripts/bedrock_cost_report.py`)**:
@@ -87,6 +90,7 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 | `STRANDS_REVIEWER_MODEL_ID` / `STRANDS_REVIEWER_MAX_TOKENS` | Isolated Fairness Reviewer model (`us.moonshotai.kimi-k3`, `8192`) |
 | `STRANDS_EMBEDDING_MODEL_ID` | Bedrock embedding model (`amazon.titan-embed-text-v2:0`) |
 | `ENABLE_AWS_KNOWLEDGE_MCP` / `ENABLE_FAIRNESS_REVIEW` / `ENABLE_WRONG_ANSWER_CHECK` | Feature toggles (`true`/`false`) for AWS Knowledge MCP docs, isolated fairness review, and `wrong_answer.cfn.yaml` negative testing |
+| `ENABLE_AGENT_SKILLS` / `AWS_SKILLS_DIRS` / `AWS_OFFICIAL_SKILLS` | Toggle portable Strands `AgentSkills` (`true`/`false`), optional search directories, and optional official AWS skill allowlist override |
 | `MAX_COST_USD` | Hard cumulative Bedrock budget cap in USD (defaults to `50.0`, overridable via `--max-cost-usd`; `<= 0` disables) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_SERVICE_NAME` | Optional OTLP HTTP collector URL (e.g., `http://localhost:4318` for Jaeger) and service name (`aws-game-rule-builder`) for live Strands span streaming |
 | `AWS_TEST_CONFIG_PATH` | Path to Account B 4-hour session JSON (`awsTestConfig.json`) |
@@ -103,6 +107,9 @@ bash setup.sh
 source .venv/bin/activate
 cp .env.example .env
 cp awsTestConfig.example.json awsTestConfig.json
+
+# Optional (recommended on a fresh machine): fetch curated official AWS skills into .aws-skills/
+.venv/bin/python scripts/sync_aws_skills.py
 
 # Offline unit tests in builder repo (141 offline tests)
 .venv/bin/pytest -v

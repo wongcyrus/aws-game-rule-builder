@@ -6,8 +6,15 @@ from strands.vended_plugins.context_offloader import ContextOffloader, InMemoryS
 
 from agents.academy_policy import format_concise_policy_prompt
 from agents.aws_task_validator import validate_cfn_local, validate_task_local
-from agents.config import PATHS, STRANDS_CONFIG
+from agents.config import (
+    AWS_OFFICIAL_SKILLS,
+    AWS_SKILLS_DIRS,
+    ENABLE_AGENT_SKILLS,
+    PATHS,
+    STRANDS_CONFIG,
+)
 from agents.logging_middleware import LoggingToolHooks
+from agents.skill_loader import AgentSkillsBundle, prepare_agent_skills
 
 
 def get_generator_instructions() -> str:
@@ -22,6 +29,8 @@ def get_generator_instructions() -> str:
         "- After writing all 12 files, ALWAYS call `validate_task_local(task_directory)` to verify every file, `instruction.md` `{{var}}` placeholder, `session.json` schema, and `test_05_check.py` AST before finishing; fix any reported issues immediately.\n"
         "- Avoid slow >5-minute stacks (such as `AWS::RDS::DBInstance`) in `BEGINNER` tasks; prefer fast-provisioning services (SQS, SNS, Lambda, DynamoDB, S3, EventBridge, StepFunctions, CloudWatch Logs/Alarms) and use `Handler: index.lambda_handler` for inline `ZipFile` Lambdas.\n"
         "- When `aws___search_documentation` / `aws___read_documentation` tools (AWS Knowledge MCP) are available, ALWAYS query official AWS documentation to verify exact CloudFormation resource properties, defaults, service constraints, and current **AWS Management Console** navigation paths, service names, tabs, and field labels before writing CFN templates or `instruction.md`.\n"
+        "- When `<available_skills>` is loaded (`skills` tool), call `skills(\"aws-game-cfn\")` before writing CloudFormation templates, `skills(\"aws-game-vpc\")` for any VPC/subnet/route-table/NACL/security-group/endpoint task, and any matching official AWS skill (such as `aws-sdk-python-usage` for `boto3` checks/cleanup or a matching AWS service skill). Use `read_skill_reference(skill_name, relative_path)` to read any listed `references/*.md` resource.\n"
+        "- **Skills precedence**: Repo game-task rules (`aws-game-cfn`, `aws-game-vpc`, AWS Academy policy, zero-leftover teardown without `DeletionPolicy: Retain`, explicit `session.json` `{{var}}` names, `region_name=json_input['aws_region']`, and intentional misconfigurations in `setup.cfn.yaml`/`wrong_answer.cfn.yaml`) ALWAYS override generic production advice in official AWS skills.\n"
         f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
         f"- Task directory (pre-created): {PATHS.game_root}/XXX_task_name/\n\n"
         + format_concise_policy_prompt()
@@ -176,6 +185,9 @@ def create_generator_agent(
     mcp_tools: list[Any],
     model: Any | None = None,
     hooks: LoggingToolHooks | None = None,
+    *,
+    enable_skills: bool | None = None,
+    skills_bundle: AgentSkillsBundle | None = None,
 ) -> Agent:
     """Create the stateful Python AWS CloudFormation task generator Strands Agent."""
     resolved_model = model or STRANDS_CONFIG.create_model_for_role("generator")
@@ -187,14 +199,24 @@ def create_generator_agent(
         preview_tokens=1000,
         include_retrieval_tool=False,
     )
+    plugins, tools, resolved_skills = prepare_agent_skills(
+        [offloader],
+        [*mcp_tools, validate_cfn_local, validate_task_local],
+        default_enabled=ENABLE_AGENT_SKILLS,
+        enable_skills=enable_skills,
+        skills_bundle=skills_bundle,
+        env_dirs=AWS_SKILLS_DIRS,
+        allowlist_raw=AWS_OFFICIAL_SKILLS,
+    )
     agent = Agent(
         name="AwsTaskGeneratorAgent",
         model=resolved_model,
         system_prompt=get_generator_instructions(),
-        tools=[*mcp_tools, validate_cfn_local, validate_task_local],
-        plugins=[offloader],
+        tools=tools,
+        plugins=plugins,
         hooks=[tool_hooks],
         trace_attributes={"workflow.role": "generator"},
     )
     agent.tool_hooks = tool_hooks  # type: ignore[attr-defined]
+    agent.skills_bundle = resolved_skills  # type: ignore[attr-defined]
     return agent

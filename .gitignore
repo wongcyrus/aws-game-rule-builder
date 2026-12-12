@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 .env
 awsTestConfig.json
+.aws-skills/
 .workflow-stop
 reports/
 environment_failed/

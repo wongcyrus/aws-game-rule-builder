@@ -325,6 +325,13 @@ ENABLE_WRONG_ANSWER_CHECK = _optional_env("ENABLE_WRONG_ANSWER_CHECK", "true").l
     "true",
     "yes",
 }
+ENABLE_AGENT_SKILLS = _optional_env("ENABLE_AGENT_SKILLS", "true").lower() in {
+    "1",
+    "true",
+    "yes",
+}
+AWS_SKILLS_DIRS = _optional_env("AWS_SKILLS_DIRS", "")
+AWS_OFFICIAL_SKILLS = _optional_env("AWS_OFFICIAL_SKILLS", "")
 
 ACADEMY_CONFIG = load_academy_session_config()
 

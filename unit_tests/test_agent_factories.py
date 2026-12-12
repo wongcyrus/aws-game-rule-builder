@@ -4,6 +4,7 @@ import pytest
 from strands.models import Model
 from strands.tools.mcp import MCPClient
 from strands.vended_plugins.context_offloader import ContextOffloader
+from strands.vended_plugins.skills import AgentSkills
 
 import agents.mcp_tools as mcp_tools_mod
 from agents.aws_agent import create_aws_agent
@@ -54,6 +55,12 @@ def test_strands_agent_factories_create_agents():
     assert isinstance(fixer.tool_hooks, LoggingToolHooks)
     assert any(isinstance(p, ContextOffloader) for p in gen._plugin_registry._plugins.values())
     assert any(isinstance(p, ContextOffloader) for p in fixer._plugin_registry._plugins.values())
+    assert any(isinstance(p, AgentSkills) for p in gen._plugin_registry._plugins.values())
+    assert any(isinstance(p, AgentSkills) for p in fixer._plugin_registry._plugins.values())
+    assert "skills" in gen.tool_names and "read_skill_reference" in gen.tool_names
+    assert "skills" in fixer.tool_names and "read_skill_reference" in fixer.tool_names
+    assert "aws-game-cfn" in gen.system_prompt
+    assert "aws-game-cfn" in fixer.system_prompt
     assert "Forbidden CFN types" in gen.system_prompt
     assert "LabRoleArn" in gen.system_prompt
     assert "test_05_check.py" in gen.system_prompt

@@ -52,6 +52,7 @@ from agents.config import (
 )
 from agents.mcp_tools import create_filesystem_mcp_client, optional_aws_knowledge_tools
 from agents.pytest_runner import run_task_pytest
+from agents.skill_loader import AgentSkillsBundle
 from agents.task_dedup import BedrockEmbedder, EmbeddingStore, format_concept_for_embedding
 from agents.task_ideas_memory_rebuilder import collect_task_ids, load_or_rebuild_memory
 from agents.task_lessons import TaskLessonsMemory
@@ -160,7 +161,7 @@ class GracefulStopController:
 
 
 def _reset_agent_hooks(agent: Any, *, clear_history: bool = False) -> None:
-    """Reset turn counters and optionally clear Strands messages + accumulated metrics."""
+    """Reset turn counters and optionally clear Strands messages, skill state, and metrics."""
     hooks = getattr(agent, "tool_hooks", None)
     if hooks is not None and hasattr(hooks, "reset_turn_counters"):
         hooks.reset_turn_counters()
@@ -168,6 +169,13 @@ def _reset_agent_hooks(agent: Any, *, clear_history: bool = False) -> None:
         messages = getattr(agent, "messages", None)
         if isinstance(messages, list):
             messages.clear()
+        state = getattr(agent, "state", None)
+        if state is not None and hasattr(state, "get") and hasattr(state, "set"):
+            skills_state = state.get("agent_skills")
+            if isinstance(skills_state, dict) and skills_state.get("activated_skills"):
+                updated_state = dict(skills_state)
+                updated_state["activated_skills"] = []
+                state.set("agent_skills", updated_state)
         if isinstance(getattr(agent, "event_loop_metrics", None), EventLoopMetrics):
             agent.event_loop_metrics = EventLoopMetrics()
 
@@ -1003,6 +1011,13 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                     generator_agent = create_generator_agent(mcp_tools=builder_tools)
                     fixer_agent = create_fixer_agent(mcp_tools=builder_tools)
                     reviewer_agent = create_reviewer_agent() if ENABLE_FAIRNESS_REVIEW else None
+                    skills_bundle = getattr(generator_agent, "skills_bundle", None)
+                    if isinstance(skills_bundle, AgentSkillsBundle):
+                        logger.info(
+                            "Loaded Strands AgentSkills: local=%s, official=%s",
+                            skills_bundle.local_skill_names,
+                            skills_bundle.official_skill_names,
+                        )
 
                     _attach_live_tool_hooks(idea_agent, live_tracer, "idea")
                     _attach_live_tool_hooks(generator_agent, live_tracer, "generator")

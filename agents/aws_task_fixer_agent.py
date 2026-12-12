@@ -6,8 +6,15 @@ from strands.vended_plugins.context_offloader import ContextOffloader, InMemoryS
 
 from agents.academy_policy import format_concise_policy_prompt
 from agents.aws_task_validator import validate_cfn_local, validate_task_local
-from agents.config import PATHS, STRANDS_CONFIG
+from agents.config import (
+    AWS_OFFICIAL_SKILLS,
+    AWS_SKILLS_DIRS,
+    ENABLE_AGENT_SKILLS,
+    PATHS,
+    STRANDS_CONFIG,
+)
 from agents.logging_middleware import LoggingToolHooks
+from agents.skill_loader import AgentSkillsBundle, prepare_agent_skills
 
 
 def get_fixer_instructions() -> str:
@@ -21,6 +28,7 @@ def get_fixer_instructions() -> str:
         "- Do NOT call `search_files` across sibling task directories looking for examples — everything needed for `answer_mode: \"update_setup\"` (which automatically runs `cfn.update_stack` on `stack_name` inside `deploy_answer(json_input)`) and `test_04_challenge.py` is documented in this prompt. Read/write ONLY files inside the target task directory.\n"
         "- After updating `setup.cfn.yaml`, `answer.cfn.yaml`, or `wrong_answer.cfn.yaml`, call `validate_cfn_local(task_directory, filename)` and then `validate_task_local(task_directory)` to verify all 12 files locally before finishing.\n"
         "- When `aws___search_documentation` / `aws___read_documentation` tools (AWS Knowledge MCP) are available, query official AWS documentation to verify exact CloudFormation resource properties and current AWS Management Console navigation paths/tabs/field labels rather than guessing.\n"
+        "- When `<available_skills>` is loaded (`skills` tool), activate `skills(\"aws-game-cfn\")` before editing CloudFormation/cleanup files, `skills(\"aws-game-vpc\")` for VPC networking tasks, and matching official AWS skills (`aws-sdk-python-usage` or service skills; use `read_skill_reference(skill_name, relative_path)` for bundled `references/*.md`). Repo game-task rules (zero-leftover teardown without `DeletionPolicy: Retain`, explicit `session.json` `{{var}}` names, `region_name=json_input['aws_region']`, and intentional `setup`/`wrong_answer` faults) ALWAYS override generic production advice.\n"
         f"- The MCP filesystem is rooted at: {PATHS.tests_root.parent}\n"
         "- Rewrite ONLY the broken file(s).\n\n"
         + format_concise_policy_prompt()
@@ -56,6 +64,9 @@ def create_fixer_agent(
     mcp_tools: list[Any],
     model: Any | None = None,
     hooks: LoggingToolHooks | None = None,
+    *,
+    enable_skills: bool | None = None,
+    skills_bundle: AgentSkillsBundle | None = None,
 ) -> Agent:
     """Create the stateful Python AWS CloudFormation task fixer Strands Agent."""
     resolved_model = model or STRANDS_CONFIG.create_model_for_role("fixer")
@@ -66,14 +77,24 @@ def create_fixer_agent(
         preview_tokens=1000,
         include_retrieval_tool=False,
     )
+    plugins, tools, resolved_skills = prepare_agent_skills(
+        [offloader],
+        [*mcp_tools, validate_cfn_local, validate_task_local],
+        default_enabled=ENABLE_AGENT_SKILLS,
+        enable_skills=enable_skills,
+        skills_bundle=skills_bundle,
+        env_dirs=AWS_SKILLS_DIRS,
+        allowlist_raw=AWS_OFFICIAL_SKILLS,
+    )
     agent = Agent(
         name="AwsTaskFixerAgent",
         model=resolved_model,
         system_prompt=get_fixer_instructions(),
-        tools=[*mcp_tools, validate_cfn_local, validate_task_local],
-        plugins=[offloader],
+        tools=tools,
+        plugins=plugins,
         hooks=[tool_hooks],
         trace_attributes={"workflow.role": "fixer"},
     )
     agent.tool_hooks = tool_hooks  # type: ignore[attr-defined]
+    agent.skills_bundle = resolved_skills  # type: ignore[attr-defined]
     return agent
