@@ -1690,3 +1690,91 @@ def test_validate_cfn_and_task_reject_lambda_vpcconfig_natgateway_and_eip(tmp_pa
     )
     pure_cfn_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
     assert pure_cfn_res["is_valid"] is True, pure_cfn_res["errors"]
+
+
+def test_validate_cfn_and_task_reject_sg_dash_groupname_and_duplicate_nacl_entry(tmp_path: Path):
+    task_dir = tmp_path / "216_vpc_sg_nacl_guard"
+    _create_valid_task(task_dir)
+
+    # 1. SecurityGroup GroupName rendered from session.json starting with 'sg-' fails at $0
+    session = json.loads((task_dir / "session.json").read_text(encoding="utf-8"))
+    session["sg_name"] = "sg-{{random_name()}}-{{random_number(100,999)}}"
+    (task_dir / "session.json").write_text(json.dumps(session), encoding="utf-8")
+    (task_dir / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  Vpc:\n"
+        "    Type: AWS::EC2::VPC\n"
+        "    Properties:\n"
+        "      CidrBlock: '10.0.0.0/16'\n"
+        "  AppSg:\n"
+        "    Type: AWS::EC2::SecurityGroup\n"
+        "    Properties:\n"
+        "      GroupName: '{{sg_name}}'\n"
+        "      GroupDescription: app sg\n"
+        "      VpcId: !Ref Vpc\n",
+        encoding="utf-8",
+    )
+    sg_cfn_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert sg_cfn_res["is_valid"] is False
+    assert any("starting with 'sg-'" in e and "app-sg-" in e for e in sg_cfn_res["errors"])
+
+    # Switching prefix to app-sg-... passes!
+    session["sg_name"] = "app-sg-{{random_name()}}-{{random_number(100,999)}}"
+    (task_dir / "session.json").write_text(json.dumps(session), encoding="utf-8")
+    sg_ok_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert sg_ok_res["is_valid"] is True, sg_ok_res["errors"]
+
+    # 2. Duplicate NACL (NetworkAclId, RuleNumber, Egress) when outbound omits Egress: true fails at $0
+    (task_dir / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  Vpc:\n"
+        "    Type: AWS::EC2::VPC\n"
+        "    Properties:\n"
+        "      CidrBlock: '10.0.0.0/16'\n"
+        "  Nacl:\n"
+        "    Type: AWS::EC2::NetworkAcl\n"
+        "    Properties:\n"
+        "      VpcId: !Ref Vpc\n"
+        "  InboundHttp:\n"
+        "    Type: AWS::EC2::NetworkAclEntry\n"
+        "    Properties:\n"
+        "      NetworkAclId: !Ref Nacl\n"
+        "      RuleNumber: 100\n"
+        "      Protocol: 6\n"
+        "      RuleAction: allow\n"
+        "      Egress: false\n"
+        "      CidrBlock: '0.0.0.0/0'\n"
+        "      PortRange:\n"
+        "        From: 80\n"
+        "        To: 80\n"
+        "  OutboundForgotEgress:\n"
+        "    Type: AWS::EC2::NetworkAclEntry\n"
+        "    Properties:\n"
+        "      NetworkAclId: !Ref Nacl\n"
+        "      RuleNumber: 100\n"
+        "      Protocol: 6\n"
+        "      RuleAction: allow\n"
+        "      CidrBlock: '0.0.0.0/0'\n"
+        "      PortRange:\n"
+        "        From: 1024\n"
+        "        To: 65535\n",
+        encoding="utf-8",
+    )
+    nacl_dup_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert nacl_dup_res["is_valid"] is False
+    assert any("duplicates inbound" in e and "Egress: true" in e for e in nacl_dup_res["errors"])
+
+    # Setting Egress: true on outbound entry passes!
+    (task_dir / "answer.cfn.yaml").write_text(
+        (task_dir / "answer.cfn.yaml")
+        .read_text(encoding="utf-8")
+        .replace(
+            "      CidrBlock: '0.0.0.0/0'\n      PortRange:\n        From: 1024",
+            "      Egress: true\n      CidrBlock: '0.0.0.0/0'\n      PortRange:\n        From: 1024",
+        ),
+        encoding="utf-8",
+    )
+    nacl_ok_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert nacl_ok_res["is_valid"] is True, nacl_ok_res["errors"]

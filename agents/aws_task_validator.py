@@ -1549,14 +1549,19 @@ _FORBIDDEN_SLOW_VPC_CFN_TYPES: frozenset[str] = frozenset(
 def _check_vpc_fast_cleanup_policy(
     resources: dict[str, Any], cfn_name: str
 ) -> list[str]:
-    """Reject VPC resources that break 300s cleanup, StatefulGrader, or Learner Lab quotas.
+    """Reject VPC resources/patterns that break 300s cleanup, deploy, or Learner Lab quotas.
 
     - ``AWS::Lambda::Function`` with ``VpcConfig`` leaves Hyperplane ENIs that take
       10-25+ minutes to detach before Subnets/SecurityGroups/VPCs can delete.
     - ``AWS::EC2::NatGateway`` and ``AWS::EC2::EIP`` cause slow 2-3 min create/delete,
       hourly cost, and Learner Lab EIP quota issues.
+    - ``AWS::EC2::SecurityGroup`` ``GroupName`` starting with ``sg-`` is rejected by EC2.
+    - ``AWS::EC2::NetworkAclEntry`` duplicate ``(NetworkAclId, RuleNumber, Egress)`` fails
+      CFN deploy (``Egress`` defaults to ``false`` when omitted).
     """
     errors: list[str] = []
+    seen_nacl_rules: dict[tuple[str, int, bool], str] = {}
+
     for logical_id, res in resources.items():
         if not isinstance(res, dict):
             continue
@@ -1578,6 +1583,50 @@ def _check_vpc_fast_cleanup_policy(
                 "Learner Lab EIP quota issues — use fast pure VPC control-plane resources "
                 "(VPC, Subnet, IGW, RouteTable, NACL, SecurityGroup, Gateway VPCEndpoint) instead"
             )
+
+        if rtype == "AWS::EC2::SecurityGroup":
+            raw_group_name = props.get("GroupName")
+            group_name_str = ""
+            if isinstance(raw_group_name, str):
+                group_name_str = raw_group_name.strip()
+            elif isinstance(raw_group_name, dict) and "Fn::Sub" in raw_group_name:
+                sub_val = raw_group_name["Fn::Sub"]
+                if isinstance(sub_val, str):
+                    group_name_str = sub_val.strip()
+                elif isinstance(sub_val, list) and sub_val and isinstance(sub_val[0], str):
+                    group_name_str = sub_val[0].strip()
+            if group_name_str.lower().startswith("sg-"):
+                errors.append(
+                    f"{cfn_name} resource '{logical_id}' (AWS::EC2::SecurityGroup) sets GroupName "
+                    f"'{group_name_str}' starting with 'sg-'; AWS EC2 rejects GroupName values in the "
+                    "format 'sg-*' — use a prefix like 'app-sg-', 'web-sg-', or 'vpc-sg-' in session.json instead"
+                )
+
+        if rtype == "AWS::EC2::NetworkAclEntry":
+            raw_rule_num = props.get("RuleNumber")
+            try:
+                rule_num = int(raw_rule_num) if raw_rule_num is not None else None
+            except (TypeError, ValueError):
+                rule_num = None
+            if rule_num is not None:
+                egress_raw = props.get("Egress", False)
+                if isinstance(egress_raw, str):
+                    is_egress = egress_raw.strip().lower() == "true"
+                else:
+                    is_egress = bool(egress_raw)
+                nacl_key = json.dumps(props.get("NetworkAclId"), sort_keys=True, default=str)
+                rule_key = (nacl_key, rule_num, is_egress)
+                if rule_key in seen_nacl_rules:
+                    prev_id = seen_nacl_rules[rule_key]
+                    direction = "outbound (Egress: true)" if is_egress else "inbound (Egress: false/omitted)"
+                    errors.append(
+                        f"{cfn_name} resource '{logical_id}' (AWS::EC2::NetworkAclEntry) duplicates "
+                        f"{direction} RuleNumber {rule_num} already declared by '{prev_id}' on the same NetworkAcl; "
+                        "Egress defaults to false in CloudFormation — explicitly set Egress: true on outbound entries "
+                        "and use unique (RuleNumber, Egress) pairs"
+                    )
+                else:
+                    seen_nacl_rules[rule_key] = logical_id
     return errors
 
 

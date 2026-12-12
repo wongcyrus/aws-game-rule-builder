@@ -63,8 +63,9 @@ _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
         "NEVER put VpcConfig on AWS::Lambda::Function (Hyperplane ENIs take 10-25+ min to detach) and NEVER use "
         "AWS::EC2::NatGateway or AWS::EC2::EIP; build fast pure VPC control-plane labs (VPC, Subnet, IGW, RouteTable, "
         "NACL, SecurityGroup, Gateway VPCEndpoint) verified via ec2.describe_* tag:Name filters (never self-referencing "
-        "*_id placeholders in session.json). In describe_network_acls(), Entry['Protocol'] is ALWAYS a string "
-        "('6' TCP, '17' UDP, '-1' All), NEVER integer 6.",
+        "*_id placeholders in session.json). SecurityGroup GroupName MUST NEVER start with 'sg-' (use 'app-sg-'/'web-sg-'); "
+        "every NetworkAclEntry MUST explicitly set Egress: false/true with unique (RuleNumber, Egress); in "
+        "describe_network_acls(), Entry['Protocol'] is ALWAYS a string ('6' TCP, '17' UDP, '-1' All), NEVER integer 6.",
     ),
 )
 
@@ -200,14 +201,17 @@ def distill_lessons_from_failure(
         or "vpcconfig" in combined.lower()
         or "natgateway" in combined.lower()
         or "timed out deleting stack" in combined.lower()
+        or "group names may not be in the format sg-" in combined.lower()
+        or "networkaclentry" in combined.lower()
         or ("strictundefined" in combined.lower() and "session.json" in combined.lower())
     ):
         extracted.append(
             (
                 "vpc",
                 "NEVER put VpcConfig on AWS::Lambda::Function or provision AWS::EC2::NatGateway/AWS::EC2::EIP; "
-                "build pure VPC control-plane labs with randomized tag:Name strings (no self-referencing *_id in session.json) "
-                "and compare NACL Entry['Protocol'] as strings ('6', '17', '-1').",
+                "SecurityGroup GroupName must never start with 'sg-' (use 'app-sg-'/'web-sg-'); every NetworkAclEntry "
+                "must explicitly set Egress: false/true without duplicate (RuleNumber, Egress); store randomized tag:Name "
+                "strings (no self-referencing *_id in session.json) and compare NACL Entry['Protocol'] as strings ('6', '17', '-1').",
             )
         )
     return extracted
