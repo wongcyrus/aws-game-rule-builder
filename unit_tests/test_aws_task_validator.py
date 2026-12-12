@@ -1558,3 +1558,135 @@ def test_validate_task_directory_rejects_session_self_references_and_nacl_int_pr
     )
     res_nacl_str = validate_task_directory(task_dir.name, task_dir)
     assert res_nacl_str.is_valid is True, res_nacl_str.reason
+
+
+def test_validate_cfn_and_task_reject_lambda_vpcconfig_natgateway_and_eip(tmp_path: Path):
+    task_dir = tmp_path / "215_vpc_fast_cleanup"
+    _create_valid_task(task_dir)
+
+    # 1. AWS::Lambda::Function with VpcConfig is rejected by both validate_cfn_local and validate_task_directory
+    (task_dir / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Parameters:\n"
+        "  LabRoleArn:\n"
+        "    Type: String\n"
+        "Resources:\n"
+        "  Vpc:\n"
+        "    Type: AWS::EC2::VPC\n"
+        "    Properties:\n"
+        "      CidrBlock: '10.0.0.0/16'\n"
+        "  Sub:\n"
+        "    Type: AWS::EC2::Subnet\n"
+        "    Properties:\n"
+        "      VpcId: !Ref Vpc\n"
+        "      CidrBlock: '10.0.1.0/24'\n"
+        "  Sg:\n"
+        "    Type: AWS::EC2::SecurityGroup\n"
+        "    Properties:\n"
+        "      GroupDescription: test sg\n"
+        "      VpcId: !Ref Vpc\n"
+        "  Fn:\n"
+        "    Type: AWS::Lambda::Function\n"
+        "    Properties:\n"
+        "      FunctionName: '{{queue_name}}'\n"
+        "      Runtime: python3.12\n"
+        "      Handler: index.lambda_handler\n"
+        "      Role: !Ref LabRoleArn\n"
+        "      Code:\n"
+        "        ZipFile: 'def lambda_handler(e, c): return 200'\n"
+        "      VpcConfig:\n"
+        "        SubnetIds: [!Ref Sub]\n"
+        "        SecurityGroupIds: [!Ref Sg]\n",
+        encoding="utf-8",
+    )
+    cfn_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert cfn_res["is_valid"] is False
+    assert any("VpcConfig" in e and "Hyperplane ENI" in e for e in cfn_res["errors"])
+
+    task_res = validate_task_directory(task_dir.name, task_dir)
+    assert task_res.is_valid is False
+    assert "VpcConfig" in task_res.reason
+
+    # 2. AWS::EC2::NatGateway and AWS::EC2::EIP are rejected at $0
+    (task_dir / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  Vpc:\n"
+        "    Type: AWS::EC2::VPC\n"
+        "    Properties:\n"
+        "      CidrBlock: '10.0.0.0/16'\n"
+        "      Tags:\n"
+        "        - Key: Name\n"
+        "          Value: '{{queue_name}}'\n"
+        "  Sub:\n"
+        "    Type: AWS::EC2::Subnet\n"
+        "    Properties:\n"
+        "      VpcId: !Ref Vpc\n"
+        "      CidrBlock: '10.0.1.0/24'\n"
+        "  NatEip:\n"
+        "    Type: AWS::EC2::EIP\n"
+        "    Properties:\n"
+        "      Domain: vpc\n"
+        "  NatGw:\n"
+        "    Type: AWS::EC2::NatGateway\n"
+        "    Properties:\n"
+        "      AllocationId: !GetAtt NatEip.AllocationId\n"
+        "      SubnetId: !Ref Sub\n",
+        encoding="utf-8",
+    )
+    nat_cfn_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert nat_cfn_res["is_valid"] is False
+    assert any("AWS::EC2::EIP" in e for e in nat_cfn_res["errors"])
+    assert any("AWS::EC2::NatGateway" in e for e in nat_cfn_res["errors"])
+
+    nat_task_res = validate_task_directory(task_dir.name, task_dir)
+    assert nat_task_res.is_valid is False
+    assert "AWS::EC2::EIP" in nat_task_res.reason or "AWS::EC2::NatGateway" in nat_task_res.reason
+
+    # 3. Pure VPC control-plane template (VPC + Subnet + IGW + RouteTable + NACL + SG) passes cleanly!
+    (task_dir / "answer.cfn.yaml").write_text(
+        "AWSTemplateFormatVersion: '2010-09-09'\n"
+        "Resources:\n"
+        "  Vpc:\n"
+        "    Type: AWS::EC2::VPC\n"
+        "    Properties:\n"
+        "      CidrBlock: '10.0.0.0/16'\n"
+        "      Tags:\n"
+        "        - Key: Name\n"
+        "          Value: '{{queue_name}}'\n"
+        "  Sub:\n"
+        "    Type: AWS::EC2::Subnet\n"
+        "    Properties:\n"
+        "      VpcId: !Ref Vpc\n"
+        "      CidrBlock: '10.0.1.0/24'\n"
+        "  Igw:\n"
+        "    Type: AWS::EC2::InternetGateway\n"
+        "  IgwAttach:\n"
+        "    Type: AWS::EC2::VPCGatewayAttachment\n"
+        "    Properties:\n"
+        "      VpcId: !Ref Vpc\n"
+        "      InternetGatewayId: !Ref Igw\n"
+        "  Rt:\n"
+        "    Type: AWS::EC2::RouteTable\n"
+        "    Properties:\n"
+        "      VpcId: !Ref Vpc\n"
+        "  DefaultRoute:\n"
+        "    Type: AWS::EC2::Route\n"
+        "    DependsOn: IgwAttach\n"
+        "    Properties:\n"
+        "      RouteTableId: !Ref Rt\n"
+        "      DestinationCidrBlock: '0.0.0.0/0'\n"
+        "      GatewayId: !Ref Igw\n"
+        "  Nacl:\n"
+        "    Type: AWS::EC2::NetworkAcl\n"
+        "    Properties:\n"
+        "      VpcId: !Ref Vpc\n"
+        "  Sg:\n"
+        "    Type: AWS::EC2::SecurityGroup\n"
+        "    Properties:\n"
+        "      GroupDescription: pure control-plane sg\n"
+        "      VpcId: !Ref Vpc\n",
+        encoding="utf-8",
+    )
+    pure_cfn_res = validate_cfn_local(str(task_dir), "answer.cfn.yaml")
+    assert pure_cfn_res["is_valid"] is True, pure_cfn_res["errors"]

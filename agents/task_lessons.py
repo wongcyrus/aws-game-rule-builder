@@ -60,10 +60,11 @@ _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "vpc",
-        "VPC/Subnet/RouteTable/NACL/IGW/SG IDs are AWS-generated at deploy time: NEVER put self-referencing *_id "
-        "placeholders in session.json; store randomized tag:Name strings (vpc_name, public_subnet_name, nacl_name, sg_name) "
-        "and look them up via ec2.describe_* Filters=[{'Name': 'tag:Name', 'Values': [...]}]. "
-        "In describe_network_acls(), Entry['Protocol'] is ALWAYS a string ('6' TCP, '17' UDP, '-1' All), NEVER integer 6.",
+        "NEVER put VpcConfig on AWS::Lambda::Function (Hyperplane ENIs take 10-25+ min to detach) and NEVER use "
+        "AWS::EC2::NatGateway or AWS::EC2::EIP; build fast pure VPC control-plane labs (VPC, Subnet, IGW, RouteTable, "
+        "NACL, SecurityGroup, Gateway VPCEndpoint) verified via ec2.describe_* tag:Name filters (never self-referencing "
+        "*_id placeholders in session.json). In describe_network_acls(), Entry['Protocol'] is ALWAYS a string "
+        "('6' TCP, '17' UDP, '-1' All), NEVER integer 6.",
     ),
 )
 
@@ -196,14 +197,17 @@ def distill_lessons_from_failure(
     if (
         "self-referencing" in combined.lower()
         or "describe_network_acls" in combined
+        or "vpcconfig" in combined.lower()
+        or "natgateway" in combined.lower()
+        or "timed out deleting stack" in combined.lower()
         or ("strictundefined" in combined.lower() and "session.json" in combined.lower())
     ):
         extracted.append(
             (
                 "vpc",
-                "NEVER put self-referencing *_id placeholders in session.json; store randomized tag:Name strings "
-                "and look up VPC/Subnet/NACL/SG via ec2.describe_* tag:Name filters. "
-                "In describe_network_acls(), Entry['Protocol'] is a string ('6', '17', '-1'), never an int.",
+                "NEVER put VpcConfig on AWS::Lambda::Function or provision AWS::EC2::NatGateway/AWS::EC2::EIP; "
+                "build pure VPC control-plane labs with randomized tag:Name strings (no self-referencing *_id in session.json) "
+                "and compare NACL Entry['Protocol'] as strings ('6', '17', '-1').",
             )
         )
     return extracted

@@ -27,6 +27,7 @@ def get_fixer_instructions() -> str:
         + "- If Lambda/StepFunctions needs a role, NEVER create `AWS::IAM::Role`; declare `Parameters: { LabRoleArn: { Type: String } }` and use `Role: { Ref: LabRoleArn }` (NEVER declare unused Parameters or hardcode IAM role ARNs).\n"
         "- For EC2 instances/LaunchTemplates needing IAM/SSM permissions, NEVER create `AWS::IAM::Role` or `AWS::IAM::InstanceProfile`; declare `Parameters: { LabInstanceProfileName: { Type: String, Default: LabInstanceProfile } }` and set `IamInstanceProfile: { Ref: LabInstanceProfileName }`.\n"
         "- Use `python3.12` for Lambda Runtime (never EOL `nodejs14.x`) and never hardcode fake AMI IDs.\n"
+        "- **NEVER** put `VpcConfig` on `AWS::Lambda::Function` (Hyperplane ENIs take 10–25+ min to detach, timing out cleanup) and **NEVER** provision `AWS::EC2::NatGateway` or `AWS::EC2::EIP`; keep VPC labs fast pure control-plane (`VPC`, `Subnet`, `InternetGateway`, `RouteTable`, `NetworkAcl`, `SecurityGroup`, Gateway `VPCEndpoint`) verified via `ec2.describe_*`.\n"
         "- NEVER hardcode 12-digit account IDs, AWS regions/AZs (`us-east-1`, `us-west-2a`), VPC/Subnet/SG/AMI IDs, `KeyName: vockey`, or uncreated external ARNs.\n"
         "- Use full-form CFN intrinsics (`Ref: ...`, `Fn::GetAtt: [Id, Arn]`, `AWS::AccountId`, `AWS::Region`, `Fn::GetAZs`) and always leave a space after colons.\n\n"
         "=== FAILURE PLAYBOOKS ===\n"

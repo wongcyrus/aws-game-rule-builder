@@ -1538,6 +1538,49 @@ def _validate_test_04_challenge(challenge_path: Path) -> list[str]:
     return errors
 
 
+_FORBIDDEN_SLOW_VPC_CFN_TYPES: frozenset[str] = frozenset(
+    {
+        "AWS::EC2::NatGateway",
+        "AWS::EC2::EIP",
+    }
+)
+
+
+def _check_vpc_fast_cleanup_policy(
+    resources: dict[str, Any], cfn_name: str
+) -> list[str]:
+    """Reject VPC resources that break 300s cleanup, StatefulGrader, or Learner Lab quotas.
+
+    - ``AWS::Lambda::Function`` with ``VpcConfig`` leaves Hyperplane ENIs that take
+      10-25+ minutes to detach before Subnets/SecurityGroups/VPCs can delete.
+    - ``AWS::EC2::NatGateway`` and ``AWS::EC2::EIP`` cause slow 2-3 min create/delete,
+      hourly cost, and Learner Lab EIP quota issues.
+    """
+    errors: list[str] = []
+    for logical_id, res in resources.items():
+        if not isinstance(res, dict):
+            continue
+        rtype = str(res.get("Type") or "")
+        props = res.get("Properties") if isinstance(res.get("Properties"), dict) else {}
+
+        if rtype == "AWS::Lambda::Function" and props.get("VpcConfig"):
+            errors.append(
+                f"{cfn_name} resource '{logical_id}' (AWS::Lambda::Function) declares VpcConfig; "
+                "VPC-attached Lambdas leave Hyperplane ENIs that take 10-25+ min to detach and "
+                "break 300s stack cleanup and StatefulGrader — omit VpcConfig and build fast pure "
+                "VPC control-plane labs verified via ec2.describe_*"
+            )
+
+        if rtype in _FORBIDDEN_SLOW_VPC_CFN_TYPES:
+            errors.append(
+                f"{cfn_name} resource '{logical_id}' uses forbidden type '{rtype}'; "
+                "NAT Gateways and Elastic IPs cause slow 2-3 min create/delete, hourly cost, and "
+                "Learner Lab EIP quota issues — use fast pure VPC control-plane resources "
+                "(VPC, Subnet, IGW, RouteTable, NACL, SecurityGroup, Gateway VPCEndpoint) instead"
+            )
+    return errors
+
+
 def _validate_cfn_file(
     cfn_path: Path,
     context: dict[str, str],
@@ -1592,6 +1635,7 @@ def _validate_cfn_file(
     errors.extend(_check_hardcoded_cfn_resource_names(raw_text, resources, cfn_path.name))
     errors.extend(_validate_no_cross_task_references(cfn_path, raw_text, cfn_path.parent.name))
     errors.extend(check_academy_cfn_policy(resources, restricted_types))
+    errors.extend(_check_vpc_fast_cleanup_policy(resources, cfn_path.name))
 
     try:
         matches = cfnlint.lint(rendered, regions=list(ALLOWED_REGIONS))
