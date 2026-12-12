@@ -15,6 +15,10 @@ from workflow.preflight import AwsPreflightInfo
 def _write_valid_task(task_dir: Path, *, wrong_answer_yaml: str | None = None) -> None:
     task_dir.mkdir(parents=True, exist_ok=True)
     (task_dir / "__init__.py").write_text("", encoding="utf-8")
+    (task_dir / "challenge.md").write_text(
+        "# SQS Queue Challenge\n\nProvision queue `{{queue_name}}` in `{{aws_region}}` with VisibilityTimeout `90`s.\n",
+        encoding="utf-8",
+    )
     (task_dir / "instruction.md").write_text(
         "Create SQS queue `{{queue_name}}` in `{{aws_region}}` with VisibilityTimeout `90` seconds.",
         encoding="utf-8",

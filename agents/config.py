@@ -250,6 +250,7 @@ class ValidationConfig:
     base_task_root: Path
     required_files: tuple[str, ...] = (
         "__init__.py",
+        "challenge.md",
         "instruction.md",
         "concept.md",
         "session.json",
@@ -263,7 +264,12 @@ class ValidationConfig:
         "test_06_cleanup.py",
     )
     cfn_files: tuple[str, ...] = ("setup.cfn.yaml", "answer.cfn.yaml", "wrong_answer.cfn.yaml")
-    template_files: tuple[str, ...] = ("setup.cfn.yaml", "answer.cfn.yaml", "instruction.md")
+    template_files: tuple[str, ...] = (
+        "setup.cfn.yaml",
+        "answer.cfn.yaml",
+        "challenge.md",
+        "instruction.md",
+    )
     restricted_cfn_resource_types: tuple[str, ...] = FORBIDDEN_CFN_RESOURCE_TYPES
 
 

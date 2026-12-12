@@ -1563,8 +1563,7 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
         _validate_no_cross_task_references(instruction_path, instruction_text, task_dir.name)
     )
     challenge_md_path = task_dir / "challenge.md"
-    if challenge_md_path.exists():
-        errors.extend(_validate_challenge_md(challenge_md_path, instruction_path, session_data))
+    errors.extend(_validate_challenge_md(challenge_md_path, instruction_path, session_data))
 
     session_keys = set(session_data.keys())
     for py_file in sorted(task_dir.glob("*.py")):

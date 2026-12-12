@@ -132,7 +132,7 @@ def review_task_fairness(
         "test_06_cleanup.py",
     ):
         file_path = task_dir / filename
-        if filename in {"challenge.md", "test_04_challenge.py"} and not file_path.exists():
+        if filename == "test_04_challenge.py" and not file_path.exists():
             continue
         content = file_path.read_text(encoding="utf-8") if file_path.exists() else "<MISSING>"
         sections.append(f"\n--- FILE: {filename} ---\n{content}")

@@ -37,6 +37,10 @@ def _create_valid_task(task_dir: Path) -> None:
         "        pass\n",
         encoding="utf-8",
     )
+    (task_dir / "challenge.md").write_text(
+        "# SQS Queue Challenge\n\nProvision standard SQS queue `{{queue_name}}` with `60`s visibility timeout.\n",
+        encoding="utf-8",
+    )
     (task_dir / "instruction.md").write_text("Create an SQS queue named {{queue_name}}.", encoding="utf-8")
     (task_dir / "concept.md").write_text("# Concept: Amazon SQS\nQueues decouple services.", encoding="utf-8")
     (task_dir / "session.json").write_text(
@@ -671,6 +675,7 @@ def test_validate_task_directory_rejects_cfn_blocking_cleanup_omissions(tmp_path
         ),
         encoding="utf-8",
     )
+    (t_s3 / "challenge.md").write_text("Enable versioning on bucket `{{bucket_name}}`.", encoding="utf-8")
     (t_s3 / "instruction.md").write_text("Update bucket {{bucket_name}}.", encoding="utf-8")
     (t_s3 / "setup.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\n"
@@ -1140,6 +1145,7 @@ def test_validate_task_directory_enforces_cfn_first_cleanup_ordering(tmp_path: P
         ),
         encoding="utf-8",
     )
+    (t_sec / "challenge.md").write_text("Fix secret `{{secret_name}}` description.", encoding="utf-8")
     (t_sec / "instruction.md").write_text("Modify secret {{secret_name}}.", encoding="utf-8")
     (t_sec / "setup.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  S:\n    Type: AWS::SecretsManager::Secret\n    Properties:\n      Name: '{{secret_name}}'\n      Description: old\n",
@@ -1210,6 +1216,7 @@ def test_validate_task_directory_enforces_cfn_first_cleanup_ordering(tmp_path: P
         ),
         encoding="utf-8",
     )
+    (t_eb / "challenge.md").write_text("Enable EventBridge rule `{{rule_name}}`.", encoding="utf-8")
     (t_eb / "instruction.md").write_text("Fix EventBridge rule {{rule_name}}.", encoding="utf-8")
     (t_eb / "setup.cfn.yaml").write_text(
         "AWSTemplateFormatVersion: '2010-09-09'\nResources:\n  R:\n    Type: AWS::Events::Rule\n    Properties:\n      Name: '{{rule_name}}'\n      ScheduleExpression: 'rate(5 minutes)'\n      State: DISABLED\n",
@@ -1337,3 +1344,10 @@ def test_validate_task_directory_validates_challenge_md_when_present(tmp_path: P
     res_cfn = validate_task_directory(task_dir.name, task_dir)
     assert res_cfn.is_valid is False
     assert "tool-agnostic" in res_cfn.reason
+
+    # 7. Missing challenge.md fails (challenge.md is strictly mandatory)
+    (task_dir / "challenge.md").unlink()
+    res_missing = validate_task_directory(task_dir.name, task_dir)
+    assert res_missing.is_valid is False
+    assert "Missing required files" in res_missing.reason
+    assert "challenge.md" in res_missing.reason
