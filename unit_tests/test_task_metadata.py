@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 
 from agents.task_metadata import (
+    DEFAULT_MARKS_BY_DIFFICULTY,
     _evaluate_3mode_junit,
     build_pack_metadata,
     build_task_metadata,
@@ -458,13 +459,14 @@ def test_validate_task_metadata_file_checks_schema_types_and_require_measured(tm
     errs_list = validate_task_metadata_file(task_dir)
     assert any("must be a JSON object" in e for e in errs_list)
 
-    # 3. Missing/invalid fields (including bool masquerading as int and negative ints)
+    # 3. Missing/invalid fields (including bool masquerading as int, odd marks, and negative ints)
     (task_dir / "metadata.json").write_text(
         json.dumps(
             {
                 "title": "   ",
                 "difficulty": "",
                 "estimated_minutes": True,
+                "marks": 15,
                 "setup_seconds_estimate": -1,
                 "check_seconds_estimate": 2.5,
                 "check_fail_seconds_estimate": False,
@@ -477,6 +479,7 @@ def test_validate_task_metadata_file_checks_schema_types_and_require_measured(tm
     assert any("title" in e for e in errs_bad)
     assert any("difficulty" in e for e in errs_bad)
     assert any("estimated_minutes" in e for e in errs_bad)
+    assert any("marks" in e for e in errs_bad)
     assert any("setup_seconds_estimate" in e for e in errs_bad)
     assert any("check_seconds_estimate" in e for e in errs_bad)
     assert any("check_fail_seconds_estimate" in e for e in errs_bad)
@@ -489,6 +492,7 @@ def test_validate_task_metadata_file_checks_schema_types_and_require_measured(tm
                 "title": "Sample Task",
                 "difficulty": "beginner",
                 "estimated_minutes": 10,
+                "marks": 20,
                 "setup_seconds_estimate": 10,
                 "check_seconds_estimate": 0,
                 "check_fail_seconds_estimate": 0,
@@ -502,13 +506,14 @@ def test_validate_task_metadata_file_checks_schema_types_and_require_measured(tm
     assert any("check_seconds_estimate" in e for e in errs_unmeasured)
     assert any("cleanup_seconds_estimate" in e for e in errs_unmeasured)
 
-    # 5. Fully measured metadata passes require_measured=True
+    # 5. Fully measured metadata passes require_measured=True; odd/bool/missing marks fail
     (task_dir / "metadata.json").write_text(
         json.dumps(
             {
                 "title": "Sample Task",
                 "difficulty": "beginner",
                 "estimated_minutes": 10,
+                "marks": 20,
                 "setup_seconds_estimate": 1,
                 "check_seconds_estimate": 3,
                 "check_fail_seconds_estimate": 0,
@@ -518,6 +523,43 @@ def test_validate_task_metadata_file_checks_schema_types_and_require_measured(tm
         encoding="utf-8",
     )
     assert validate_task_metadata_file(task_dir, require_measured=True) == []
+
+    for bad_marks in (None, 0, 1, 15, True, "20"):
+        payload = {
+            "title": "Sample Task",
+            "difficulty": "beginner",
+            "estimated_minutes": 10,
+            "setup_seconds_estimate": 1,
+            "check_seconds_estimate": 3,
+            "check_fail_seconds_estimate": 0,
+            "cleanup_seconds_estimate": 15,
+        }
+        if bad_marks is not None:
+            payload["marks"] = bad_marks
+        (task_dir / "metadata.json").write_text(json.dumps(payload), encoding="utf-8")
+        errs_m = validate_task_metadata_file(task_dir, require_measured=True)
+        assert any("marks" in e for e in errs_m), f"Expected marks error for {bad_marks!r}"
+
+
+def test_build_task_metadata_assigns_default_marks_by_difficulty_and_preserves_manual(tmp_path: Path):
+    assert DEFAULT_MARKS_BY_DIFFICULTY == {"beginner": 20, "intermediate": 40, "advanced": 60}
+    for diff, expected_marks in (("beginner", 20), ("intermediate", 40), ("advanced", 60)):
+        tdir = tmp_path / f"100_task_{diff}"
+        _create_sample_task(tdir)
+        meta = build_task_metadata(tdir, memory_var={"difficulty": diff.upper()})
+        assert meta["marks"] == expected_marks
+        assert meta["provenance"]["marks"] == "default"
+
+    # Manual marks override is preserved on subsequent builds
+    t_manual = tmp_path / "101_manual_marks"
+    _create_sample_task(t_manual)
+    m1 = build_task_metadata(t_manual, memory_var={"difficulty": "BEGINNER"})
+    m1["marks"] = 30
+    m1["provenance"]["marks"] = "manual"
+    (t_manual / "metadata.json").write_text(json.dumps(m1), encoding="utf-8")
+    m2 = build_task_metadata(t_manual, memory_var={"difficulty": "ADVANCED"})
+    assert m2["marks"] == 30
+    assert m2["provenance"]["marks"] == "manual"
 
 
 def test_workflow_runner_rejects_task_when_metadata_not_measured_or_write_fails(

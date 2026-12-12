@@ -422,6 +422,90 @@ def _validate_instruction_md(instruction_path: Path, session_data: dict[str, Any
     return errors
 
 
+_CHALLENGE_FORBIDDEN_VAR_PREFIXES: tuple[str, ...] = ("wrong_",)
+_CHALLENGE_INTERNAL_VAR_PREFIXES: tuple[str, ...] = (
+    "challenge_",
+    "wrong_",
+    "decoy_",
+    "broken_",
+    "bad_",
+)
+
+
+def _validate_challenge_md(
+    challenge_path: Path, instruction_path: Path, session_data: dict[str, Any]
+) -> list[str]:
+    """Validate optional challenge.md (100% marks brief) for fairness, zero leaks, and distinctness."""
+    raw_text = challenge_path.read_text(encoding="utf-8")
+    stripped = raw_text.strip()
+    if not stripped:
+        return ["challenge.md is empty"]
+
+    errors: list[str] = []
+    errors.extend(_validate_jinja_syntax(challenge_path))
+
+    harness_match = _TEST_HARNESS_REF_RE.search(raw_text)
+    if harness_match:
+        errors.append(
+            f"challenge.md must be student-facing and must not reference internal test harness item '{harness_match.group(0)}'"
+        )
+
+    task_name_lower = challenge_path.parent.name.lower()
+    if "cloudformation" not in task_name_lower and "cfn" not in task_name_lower:
+        cfn_match = _CFN_IN_INSTRUCTION_RE.search(raw_text)
+        if cfn_match:
+            errors.append(
+                "challenge.md must be tool-agnostic (students can use AWS Console, CLI, SDK, or IaC) "
+                f"and must not require CloudFormation or mention '{cfn_match.group(0)}'"
+            )
+
+    errors.extend(
+        _validate_portability(
+            challenge_path,
+            raw_text,
+            check_region=True,
+            check_aws_ids=True,
+            check_iam_role_arn=False,
+        )
+    )
+    errors.extend(_validate_no_cross_task_references(challenge_path, raw_text, challenge_path.parent.name))
+
+    allowed_vars = set(session_data.keys()) | _BUILTIN_SESSION_KEYS
+    referenced_vars = set(_JINJA_VAR_RE.findall(raw_text))
+    for var_name in sorted(referenced_vars):
+        if var_name.startswith(_CHALLENGE_FORBIDDEN_VAR_PREFIXES) or var_name == "answer_stack_name":
+            errors.append(
+                f"challenge.md must not leak internal fixture variable '{{{{{var_name}}}}}'"
+            )
+        elif var_name not in allowed_vars:
+            errors.append(
+                f"challenge.md references undefined session.json variable '{{{{{var_name}}}}}'"
+            )
+
+    if re.search(r"\bwrong_[a-zA-Z0-9_]+\b", raw_text):
+        errors.append(
+            "challenge.md must not reference internal 'wrong_*' fixture names or placeholders"
+        )
+
+    for key in session_data:
+        if key in _BUILTIN_SESSION_KEYS or key.startswith(_CHALLENGE_INTERNAL_VAR_PREFIXES):
+            continue
+        if not re.search(rf"\{{\{{\s*{re.escape(key)}\s*\}}\}}", raw_text):
+            errors.append(
+                f"challenge.md must include required session variable '{{{{{key}}}}}' so students can earn 100% marks fairly"
+            )
+
+    if instruction_path.exists():
+        norm_ch = re.sub(r"\s+", " ", stripped)
+        norm_inst = re.sub(r"\s+", " ", instruction_path.read_text(encoding="utf-8").strip())
+        if norm_ch == norm_inst:
+            errors.append(
+                "challenge.md must be distinct from instruction.md (concise 100%-marks brief without step-by-step guide spoilers)"
+            )
+
+    return errors
+
+
 def _collect_cfn_string_tokens(obj: Any, tokens: list[str]) -> None:
     """Recursively collect all string values from parsed CloudFormation sections."""
     if isinstance(obj, str):
@@ -1478,6 +1562,9 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
     errors.extend(
         _validate_no_cross_task_references(instruction_path, instruction_text, task_dir.name)
     )
+    challenge_md_path = task_dir / "challenge.md"
+    if challenge_md_path.exists():
+        errors.extend(_validate_challenge_md(challenge_md_path, instruction_path, session_data))
 
     session_keys = set(session_data.keys())
     for py_file in sorted(task_dir.glob("*.py")):

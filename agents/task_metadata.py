@@ -17,6 +17,12 @@ from agents.task_dedup import extract_cfn_fingerprint
 
 SCHEMA_VERSION = 1
 
+DEFAULT_MARKS_BY_DIFFICULTY: dict[str, int] = {
+    "beginner": 20,
+    "intermediate": 40,
+    "advanced": 60,
+}
+
 PROVENANCE_RANK: dict[str, int] = {
     "default": 0,
     "idea_memory": 1,
@@ -437,6 +443,12 @@ def validate_task_metadata_file(
     if not _is_strict_int(est_min) or est_min < 1:
         errors.append(f"{tdir.name}: metadata.json 'estimated_minutes' must be an integer >= 1")
 
+    marks = data.get("marks")
+    if not _is_strict_int(marks) or marks < 2 or marks % 2 != 0:
+        errors.append(
+            f"{tdir.name}: metadata.json 'marks' must be an even integer >= 2 (got {marks!r})"
+        )
+
     for key in WAIT_ESTIMATE_KEYS:
         val = data.get(key)
         if not _is_strict_int(val) or val < 0:
@@ -831,6 +843,13 @@ def build_task_metadata(
     else:
         est_minutes, est_src = (10 if task_type == "create" else 15), "default"
 
+    raw_marks = (memory_var or {}).get("marks")
+    if _is_strict_int(raw_marks) and raw_marks >= 2 and raw_marks % 2 == 0:
+        marks_val, marks_src = int(raw_marks), "idea_memory"
+    else:
+        marks_val = DEFAULT_MARKS_BY_DIFFICULTY.get(difficulty, 20)
+        marks_src = "default"
+
     trace_map = dict(trace_phase_estimates or {})
     if trace_setup_seconds is not None and "setup_seconds_estimate" not in trace_map:
         trace_map["setup_seconds_estimate"] = int(trace_setup_seconds)
@@ -875,6 +894,7 @@ def build_task_metadata(
         ("task_type", task_type, task_type_src),
         ("difficulty", difficulty, diff_src),
         ("estimated_minutes", est_minutes, est_src),
+        ("marks", marks_val, marks_src),
         ("setup_seconds_estimate", setup_sec, setup_src),
         ("check_seconds_estimate", check_sec, check_src),
         ("check_fail_seconds_estimate", check_fail_sec, check_fail_src),
@@ -1150,6 +1170,7 @@ def build_pack_metadata(
             "task_type": meta["task_type"],
             "difficulty": meta["difficulty"],
             "estimated_minutes": meta["estimated_minutes"],
+            "marks": meta["marks"],
             "setup_seconds_estimate": meta["setup_seconds_estimate"],
             "check_seconds_estimate": meta["check_seconds_estimate"],
             "check_fail_seconds_estimate": meta["check_fail_seconds_estimate"],

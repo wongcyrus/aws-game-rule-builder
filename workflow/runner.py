@@ -174,6 +174,7 @@ def _reset_agent_hooks(agent: Any, *, clear_history: bool = False) -> None:
 
 _FAIRNESS_WATCHED_FILES = (
     "session.json",
+    "challenge.md",
     "instruction.md",
     "setup.cfn.yaml",
     "answer.cfn.yaml",
@@ -384,7 +385,7 @@ def classify_failure_stage(
 
     if not validation.is_valid:
         reason = validation.reason
-        if "instruction.md" in reason:
+        if "instruction.md" in reason or "challenge.md" in reason:
             return "instruction"
         if any(
             tok in reason
@@ -431,8 +432,9 @@ def classify_failure_stage(
 
 _STAGE_GUIDANCE = {
     "instruction": (
-        "Focus on `instruction.md`: make it strictly student-facing, include all task "
-        "`session.json` `{{variables}}`, and explicitly specify every property tested in `test_05_check.py`."
+        "Focus on `challenge.md` and `instruction.md`: keep both strictly student-facing and tool-agnostic, "
+        "ensure `challenge.md` (100% marks brief) is distinct from `instruction.md` (50% detailed guide) with zero `wrong_*` leaks "
+        "and zero step-by-step spoilers while specifying all required `{{variables}}` and grading targets tested in `test_05_check.py`."
     ),
     "cfn": (
         "Focus on `setup.cfn.yaml` / `answer.cfn.yaml`: fix CloudFormation syntax, Academy guardrails, "
@@ -528,7 +530,8 @@ def run_single_task_workflow(
         "have a complete idempotent CFN-first test_06_cleanup.py (pre-stack ONLY non-CFN data contents/active runs like S3 objects/versions and ECR images, "
         "call delete_task_stacks first, then post-stack clean unmanaged side effects like /aws/lambda/* logs and Secrets Manager ForceDeleteWithoutRecovery=True "
         "plus all student-created resources via boto3 for create tasks), "
-        "and instruction.md must be strictly student-facing and tool-agnostic (no CloudFormation requirement or test harness filenames).\n"
+        "and author BOTH `challenge.md` (concise 100%-marks challenge brief with all required `{{variables}}` & grading targets, zero step-by-step spoilers or `wrong_*` leaks) "
+        "and `instruction.md` (detailed step-by-step guide unlocked at 50% marks), both strictly student-facing and tool-agnostic (no CloudFormation requirement or test harness filenames).\n"
     )
     if lessons_section:
         gen_prompt += f"\n{lessons_section}\n"

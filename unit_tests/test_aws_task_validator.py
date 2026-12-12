@@ -1281,3 +1281,59 @@ def test_validate_task_directory_enforces_cfn_first_cleanup_ordering(tmp_path: P
     )
     res_pure_cfn = validate_task_directory(t_eb.name, t_eb)
     assert res_pure_cfn.is_valid is True, res_pure_cfn.reason
+
+
+def test_validate_task_directory_validates_challenge_md_when_present(tmp_path: Path):
+    task_dir = tmp_path / "080_sqs_challenge_md"
+    _create_valid_task(task_dir)
+
+    # 1. Valid distinct challenge.md with required {{queue_name}} passes
+    (task_dir / "challenge.md").write_text(
+        "# SQS Queue Challenge\n\n"
+        "Your application needs a standard Amazon SQS queue named `{{queue_name}}` "
+        "with a `60`-second visibility timeout.\n",
+        encoding="utf-8",
+    )
+    res_ok = validate_task_directory(task_dir.name, task_dir)
+    assert res_ok.is_valid is True, res_ok.reason
+
+    # 2. Empty challenge.md fails
+    (task_dir / "challenge.md").write_text("   \n", encoding="utf-8")
+    res_empty = validate_task_directory(task_dir.name, task_dir)
+    assert res_empty.is_valid is False
+    assert "challenge.md is empty" in res_empty.reason
+
+    # 3. Verbatim copy of instruction.md fails
+    (task_dir / "challenge.md").write_text(
+        (task_dir / "instruction.md").read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    res_dup = validate_task_directory(task_dir.name, task_dir)
+    assert res_dup.is_valid is False
+    assert "distinct from instruction.md" in res_dup.reason
+
+    # 4. Undefined placeholder fails
+    (task_dir / "challenge.md").write_text(
+        "# Challenge\nCreate queue `{{queue_name}}` and `{{nonexistent_var}}`.\n",
+        encoding="utf-8",
+    )
+    res_undef = validate_task_directory(task_dir.name, task_dir)
+    assert res_undef.is_valid is False
+    assert "undefined session.json variable '{{nonexistent_var}}'" in res_undef.reason
+
+    # 5. wrong_* fixture leak fails
+    (task_dir / "challenge.md").write_text(
+        "# Challenge\nFix `{{queue_name}}` (do not use `wrong_endpoint`).\n",
+        encoding="utf-8",
+    )
+    res_wrong = validate_task_directory(task_dir.name, task_dir)
+    assert res_wrong.is_valid is False
+    assert "wrong_*" in res_wrong.reason
+
+    # 6. CloudFormation mandate leak in non-CFN task fails
+    (task_dir / "challenge.md").write_text(
+        "# Challenge\nDeploy a CloudFormation stack for `{{queue_name}}`.\n",
+        encoding="utf-8",
+    )
+    res_cfn = validate_task_directory(task_dir.name, task_dir)
+    assert res_cfn.is_valid is False
+    assert "tool-agnostic" in res_cfn.reason

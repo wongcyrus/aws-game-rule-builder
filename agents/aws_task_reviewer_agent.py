@@ -67,9 +67,10 @@ REVIEWER_INSTRUCTIONS = (
     "2. **No untested core requirements (`untested_requirements`)**: Every core technical requirement in "
     "`instruction.md` (triggers, permissions, key properties, alarm actions, etc.) SHOULD be verified in "
     "`test_04_challenge.py` / `test_05_check.py` (ignoring trivial helper advice).\n"
-    "3. **Student solvability (`student_solvable_via_console`)**: Could a student following `instruction.md` "
+    "3. **Student solvability (`student_solvable_via_console`) & `challenge.md` fairness**: Could a student following `challenge.md` (when present, 100% marks) or `instruction.md` (50% Detailed Guide) "
     "via AWS Console or CLI pass `test_05_check.py` (and `test_04_challenge.py` when present) without guessing hidden CFN resource names or CloudFormation-only artifacts? "
-    "Also fail (`passed=false`, `failure_stage='instruction'`, `student_solvable_via_console=false`) if a non-CloudFormation task's `instruction.md` tells students to write/deploy a CloudFormation stack/template or declares CFN parameters (`LabRoleArn`, `LabInstanceProfileName`, `Ref:`) instead of stating `LabRole`/`LabInstanceProfile` directly.\n"
+    "When `challenge.md` is present, verify it states EVERY required resource name (`{{var}}`) and grading target asserted in `test_05_check.py`, is distinct from `instruction.md`, does NOT spoil step-by-step clicks or root-cause fixes, and does NOT leak `wrong_*` fixtures. "
+    "Also fail (`passed=false`, `failure_stage='instruction'`, `student_solvable_via_console=false`) if a non-CloudFormation task's `challenge.md` or `instruction.md` tells students to write/deploy a CloudFormation stack/template or declares CFN parameters (`LabRoleArn`, `LabInstanceProfileName`, `Ref:`) instead of stating `LabRole`/`LabInstanceProfile` directly.\n"
     "4. **External ARN hallucinations**: Verify `answer.cfn.yaml` does NOT reference uncreated external ARNs "
     "(even via `!Sub 'arn:aws:...:NonExistent...'`); required dependencies must be created in `setup.cfn.yaml` or `answer.cfn.yaml`.\n"
     "5. **Task independence & random-order safety**: Verify EVERY AWS physical resource name (and custom `metric_namespace`) in `session.json`, "
@@ -122,6 +123,7 @@ def review_task_fairness(
     ]
     for filename in (
         "session.json",
+        "challenge.md",
         "instruction.md",
         "setup.cfn.yaml",
         "answer.cfn.yaml",
@@ -130,7 +132,7 @@ def review_task_fairness(
         "test_06_cleanup.py",
     ):
         file_path = task_dir / filename
-        if filename == "test_04_challenge.py" and not file_path.exists():
+        if filename in {"challenge.md", "test_04_challenge.py"} and not file_path.exists():
             continue
         content = file_path.read_text(encoding="utf-8") if file_path.exists() else "<MISSING>"
         sections.append(f"\n--- FILE: {filename} ---\n{content}")
