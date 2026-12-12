@@ -16,6 +16,8 @@ class ValidationResult(BaseModel):
 class TestResult(BaseModel):
     """Structured test result from pytest runner."""
 
+    __test__ = False
+
     is_valid: bool = Field(description="Whether tests passed")
     reason: str = Field(description="Test execution summary")
     task_id: str = Field(description="Task ID being tested")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import logging
@@ -9,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 from typing import TYPE_CHECKING, Any
 
@@ -209,20 +211,32 @@ class BedrockEmbedder:
             self._client = STRANDS_CONFIG.create_boto_session().client("bedrock-runtime")
         return self._client
 
-    def embed(self, text: str) -> list[float] | None:
+    def embed(
+        self,
+        text: str,
+        *,
+        usage_tracker: Any | None = None,
+        task_id: str = "embedding",
+    ) -> list[float] | None:
         """Return a normalized embedding vector, or None on error."""
         if not text.strip():
             return None
         try:
+            truncated = text[:8000]
             body = json.dumps(
                 {
-                    "inputText": text[:8000],
+                    "inputText": truncated,
                     "dimensions": self.dimensions,
                     "normalize": True,
                 }
             )
             response = self._get_client().invoke_model(modelId=self.model_id, body=body)
             payload = json.loads(response["body"].read())
+            if usage_tracker is not None and hasattr(usage_tracker, "record_embedding_call"):
+                toks = int(payload.get("inputTextTokenCount") or max(1, len(truncated) // 4))
+                usage_tracker.record_embedding_call(
+                    task_id=task_id, model_id=self.model_id, input_tokens=toks
+                )
             vector = payload.get("embedding")
             if isinstance(vector, list) and vector:
                 return [float(x) for x in vector]
@@ -246,7 +260,16 @@ class EmbeddingStore:
             data = json.loads(self.store_path.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 self._vectors = data
-        except (json.JSONDecodeError, OSError):
+        except json.JSONDecodeError as exc:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup = self.store_path.with_name(f"{self.store_path.name}.corrupt.{stamp}")
+            try:
+                shutil.copy2(self.store_path, backup)
+                logger.warning("Backed up corrupted embedding store to %s (%s)", backup, exc)
+            except OSError:
+                pass
+            self._vectors = {}
+        except OSError:
             self._vectors = {}
 
     def save(self) -> None:
@@ -363,32 +386,41 @@ def _extract_prefix_num(task_id: str) -> int | None:
     return int(match.group(1)) if match else None
 
 
+_SAFE_TASK_ID_RE = re.compile(r"^\d{3,}_[a-z0-9_]+$")
+
+
+def _sanitize_task_slug(raw_task_id: str, difficulty: str) -> str:
+    slug = re.sub(r"^\d+_+", "", raw_task_id.strip())
+    slug = re.sub(r"[^a-z0-9_]+", "_", slug.lower()).strip("_")
+    return slug or f"task_{difficulty.lower()}"
+
+
 def allocate_unique_task_ids(concept: AwsTaskConcept, used_ids: set[str]) -> AwsTaskConcept:
-    """Ensure every variation task_id uses an unused numeric prefix and ID."""
+    """Ensure every variation task_id uses a safe sanitized slug and an unused numeric prefix."""
     used_nums = {n for tid in used_ids if (n := _extract_prefix_num(tid)) is not None}
 
     candidate_ids = [v.task_id for v in concept.variations]
     candidate_nums = [_extract_prefix_num(tid) for tid in candidate_ids]
+    all_safe = all(_SAFE_TASK_ID_RE.fullmatch(tid) for tid in candidate_ids)
     has_collision = (
         any(tid in used_ids for tid in candidate_ids)
         or any(num is not None and num in used_nums for num in candidate_nums)
         or len(set(candidate_ids)) != len(candidate_ids)
         or any(num is None for num in candidate_nums)
+        or len(set(n for n in candidate_nums if n is not None)) != len(candidate_ids)
     )
-    if not has_collision:
-        valid_nums = [n for n in candidate_nums if n is not None]
-        if len(set(valid_nums)) == len(valid_nums):
-            return concept
+    if not has_collision and all_safe:
+        return concept
 
     next_num = max(used_nums, default=0) + 1
     updated = []
-    for var in concept.variations:
-        slug = re.sub(r"^\d+_+", "", var.task_id.strip())
-        slug = re.sub(r"[^a-z0-9_]+", "_", slug.lower()).strip("_")
-        if not slug:
-            slug = f"task_{var.difficulty.lower()}"
-        new_id = f"{next_num:03d}_{slug}"
-        next_num += 1
+    for var, existing_num in zip(concept.variations, candidate_nums):
+        slug = _sanitize_task_slug(var.task_id, var.difficulty)
+        if not has_collision and existing_num is not None:
+            new_id = f"{existing_num:03d}_{slug}"
+        else:
+            new_id = f"{next_num:03d}_{slug}"
+            next_num += 1
         updated.append(var.model_copy(update={"task_id": new_id}))
     return concept.model_copy(update={"variations": updated})
 

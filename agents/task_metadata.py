@@ -168,9 +168,8 @@ def _can_override(existing_source: str | None, new_source: str, *, force: bool =
     return PROVENANCE_RANK.get(new_source, 0) >= PROVENANCE_RANK.get(existing_source, 0)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    serialized = json.dumps(payload, indent=2) + "\n"
     tmp_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(
@@ -182,7 +181,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
             delete=False,
         ) as tmp:
             tmp_path = Path(tmp.name)
-            tmp.write(serialized)
+            tmp.write(content)
             tmp.flush()
             os.fsync(tmp.fileno())
         os.replace(tmp_path, path)
@@ -190,6 +189,10 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         if tmp_path is not None and tmp_path.exists():
             tmp_path.unlink(missing_ok=True)
         raise
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    _atomic_write_text(path, json.dumps(payload, indent=2) + "\n")
 
 
 def infer_category(services: list[str], *, title: str = "") -> str:
@@ -370,15 +373,35 @@ def _parse_artifact_verification(reports_root: Path | None, task_id: str) -> dic
     return result
 
 
+_CANONICAL_PHASE_TOKENS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("test_01_setup", ("test_01_setup", "test_setup")),
+    ("test_02_ready", ("test_02_ready", "test_ready")),
+    ("test_03_answer", ("test_03_answer", "test_answer")),
+    ("test_04_challenge", ("test_04_challenge", "test_challenge")),
+    ("test_05_check", ("test_05_check", "test_check")),
+    ("test_06_cleanup", ("test_06_cleanup", "test_cleanup")),
+)
+
+
+def _canonical_phase_for_testcase(file_attr: str, classname: str, name: str) -> str | None:
+    ctx = " ".join(filter(None, (file_attr, classname, name)))
+    for phase_key, tokens in _CANONICAL_PHASE_TOKENS:
+        if any(tok in ctx for tok in tokens):
+            return phase_key
+    return None
+
+
 def parse_junit_xml(junit_path: Path) -> dict[str, Any]:
-    """Parse pytest --junitxml into per-phase durations and exact pass/fail/skip statuses."""
+    """Parse pytest --junitxml into per-testcase and per-phase durations and pass/fail/skip statuses."""
     tree = ET.parse(junit_path)
     root = tree.getroot()
     cases: dict[str, dict[str, Any]] = {}
+    phases: dict[str, dict[str, Any]] = {}
     total_time = 0.0
     for tc in root.iter("testcase"):
         name = tc.attrib.get("name", "")
         classname = tc.attrib.get("classname", "")
+        file_attr = tc.attrib.get("file", "")
         duration = float(tc.attrib.get("time", "0") or 0.0)
         total_time += duration
         if tc.find("failure") is not None or tc.find("error") is not None:
@@ -388,10 +411,32 @@ def parse_junit_xml(junit_path: Path) -> dict[str, Any]:
         else:
             status = "passed"
         key = name or classname
+        if key in cases:
+            # Preserve unique entry if two files define the same test function name
+            key = f"{classname}::{name}" if classname else f"{key}_{len(cases)}"
         cases[key] = {"status": status, "duration_seconds": round(duration, 2)}
+
+        phase_key = _canonical_phase_for_testcase(file_attr, classname, name)
+        if phase_key is not None:
+            existing = phases.get(phase_key)
+            if existing is None:
+                phases[phase_key] = {"status": status, "duration_seconds": round(duration, 2)}
+            else:
+                prev_status = existing["status"]
+                if prev_status == "failed" or status == "failed":
+                    merged_status = "failed"
+                elif prev_status == "skipped" or status == "skipped":
+                    merged_status = "skipped"
+                else:
+                    merged_status = "passed"
+                phases[phase_key] = {
+                    "status": merged_status,
+                    "duration_seconds": round(existing["duration_seconds"] + duration, 2),
+                }
     return {
         "total_duration_seconds": round(total_time, 2),
         "cases": cases,
+        "phases": phases,
     }
 
 
@@ -491,6 +536,36 @@ def _phase_duration(
     return 0.0, False
 
 
+def _resolve_junit_phase(
+    junit_dict: dict[str, Any] | None,
+    phase_key: str,
+    *aliases: str,
+) -> dict[str, Any] | None:
+    """Look up a canonical phase from parsed JUnit 'phases' first, falling back to 'cases' aliases."""
+    if not junit_dict:
+        return None
+    phases = junit_dict.get("phases")
+    if isinstance(phases, dict) and phase_key in phases:
+        return phases[phase_key]
+    cases = junit_dict.get("cases") or {}
+    for alias in (phase_key, *aliases):
+        entry = cases.get(alias)
+        if isinstance(entry, dict):
+            return entry
+    return None
+
+
+def _phase_entry_duration(entry: dict[str, Any] | None) -> tuple[float, bool]:
+    if not isinstance(entry, dict):
+        return 0.0, False
+    raw = entry.get("duration_seconds")
+    if raw is None:
+        raw = entry.get("duration_s")
+    if raw is not None:
+        return float(raw), True
+    return 0.0, False
+
+
 def _evaluate_3mode_junit(
     answer_junit: dict[str, Any],
     skip_junit: dict[str, Any],
@@ -498,35 +573,61 @@ def _evaluate_3mode_junit(
 ) -> dict[str, Any]:
     """Evaluate strict 3-mode verification criteria and extract real per-phase AWS durations."""
     ans_cases = answer_junit["cases"]
-    skp_cases = skip_junit["cases"]
-    wrg_cases = wrong_junit["cases"] if wrong_junit else {}
 
     answer_passed = bool(ans_cases) and all(c["status"] == "passed" for c in ans_cases.values())
-    skip_check_failed = (
-        skp_cases.get("test_answer", {}).get("status") == "skipped"
-        and (
-            skp_cases.get("test_check", {}).get("status") == "failed"
-            or skp_cases.get("test_challenge", {}).get("status") == "failed"
-        )
+
+    skp_setup = _resolve_junit_phase(skip_junit, "test_01_setup", "test_setup")
+    skp_ready = _resolve_junit_phase(skip_junit, "test_02_ready", "test_ready")
+    skp_ans = _resolve_junit_phase(skip_junit, "test_03_answer", "test_answer")
+    skp_ch = _resolve_junit_phase(skip_junit, "test_04_challenge", "test_challenge")
+    skp_ck = _resolve_junit_phase(skip_junit, "test_05_check", "test_check")
+    skp_cl = _resolve_junit_phase(skip_junit, "test_06_cleanup", "test_cleanup")
+    skp_setup_ok = (skp_setup is None or skp_setup.get("status") != "failed") and (
+        skp_ready is None or skp_ready.get("status") != "failed"
     )
+    skp_check_ok = (
+        (skp_ck is not None and skp_ck.get("status") == "failed")
+        or (skp_ck is None and skp_ch is not None and skp_ch.get("status") == "failed")
+    )
+    skip_check_failed = (
+        skp_setup_ok
+        and skp_ans is not None
+        and skp_ans.get("status") == "skipped"
+        and skp_check_ok
+        and (skp_cl is None or skp_cl.get("status") != "failed")
+    )
+
     wrong_check_failed: bool | None = None
     if wrong_junit is not None:
+        wrg_setup = _resolve_junit_phase(wrong_junit, "test_01_setup", "test_setup")
+        wrg_ready = _resolve_junit_phase(wrong_junit, "test_02_ready", "test_ready")
+        wrg_ans = _resolve_junit_phase(wrong_junit, "test_03_answer", "test_answer")
+        wrg_ch = _resolve_junit_phase(wrong_junit, "test_04_challenge", "test_challenge")
+        wrg_ck = _resolve_junit_phase(wrong_junit, "test_05_check", "test_check")
+        wrg_cl = _resolve_junit_phase(wrong_junit, "test_06_cleanup", "test_cleanup")
+        wrg_setup_ok = (wrg_setup is None or wrg_setup.get("status") != "failed") and (
+            wrg_ready is None or wrg_ready.get("status") != "failed"
+        )
+        wrg_check_ok = (
+            (wrg_ck is not None and wrg_ck.get("status") == "failed")
+            or (wrg_ck is None and wrg_ch is not None and wrg_ch.get("status") == "failed")
+        )
         wrong_check_failed = (
-            wrg_cases.get("test_answer", {}).get("status") == "passed"
-            and (
-                wrg_cases.get("test_check", {}).get("status") == "failed"
-                or wrg_cases.get("test_challenge", {}).get("status") == "failed"
-            )
-            and wrg_cases.get("test_cleanup", {}).get("status") == "passed"
+            wrg_setup_ok
+            and wrg_ans is not None
+            and wrg_ans.get("status") == "passed"
+            and wrg_check_ok
+            and wrg_cl is not None
+            and wrg_cl.get("status") == "passed"
         )
 
     # 1. setup_seconds_estimate: max(test_01_setup + test_02_ready) across all modes
     setup_samples: list[float] = []
-    for mode_cases in (ans_cases, skp_cases, wrg_cases):
-        if not mode_cases:
+    for mode_j in (answer_junit, skip_junit, wrong_junit):
+        if not mode_j:
             continue
-        s_dur, s_ok = _phase_duration(mode_cases, "test_setup", "test_01_setup")
-        r_dur, r_ok = _phase_duration(mode_cases, "test_ready", "test_02_ready")
+        s_dur, s_ok = _phase_entry_duration(_resolve_junit_phase(mode_j, "test_01_setup", "test_setup"))
+        r_dur, r_ok = _phase_entry_duration(_resolve_junit_phase(mode_j, "test_02_ready", "test_ready"))
         if s_ok or r_ok:
             setup_samples.append(s_dur + r_dur)
     setup_estimate = _to_wait_seconds(max(setup_samples)) if setup_samples else 0
@@ -534,27 +635,27 @@ def _evaluate_3mode_junit(
         setup_estimate = 1
 
     # 2. check_seconds_estimate: test_04_challenge + test_05_check from full_answer
-    ans_ch_dur, ans_ch_ok = _phase_duration(ans_cases, "test_challenge", "test_04_challenge")
-    ans_ck_dur, ans_ck_ok = _phase_duration(ans_cases, "test_check", "test_05_check")
+    ans_ch_dur, ans_ch_ok = _phase_entry_duration(_resolve_junit_phase(answer_junit, "test_04_challenge", "test_challenge"))
+    ans_ck_dur, ans_ck_ok = _phase_entry_duration(_resolve_junit_phase(answer_junit, "test_05_check", "test_check"))
     check_estimate = _to_wait_seconds(ans_ch_dur + ans_ck_dur) if (ans_ch_ok or ans_ck_ok) else 0
 
     # 3. check_fail_seconds_estimate: max(test_04_challenge + test_05_check) across skip & wrong
     fail_samples: list[float] = []
-    for mode_cases in (skp_cases, wrg_cases):
-        if not mode_cases:
+    for mode_j in (skip_junit, wrong_junit):
+        if not mode_j:
             continue
-        ch_dur, ch_ok = _phase_duration(mode_cases, "test_challenge", "test_04_challenge")
-        ck_dur, ck_ok = _phase_duration(mode_cases, "test_check", "test_05_check")
+        ch_dur, ch_ok = _phase_entry_duration(_resolve_junit_phase(mode_j, "test_04_challenge", "test_challenge"))
+        ck_dur, ck_ok = _phase_entry_duration(_resolve_junit_phase(mode_j, "test_05_check", "test_check"))
         if ch_ok or ck_ok:
             fail_samples.append(ch_dur + ck_dur)
     check_fail_estimate = _to_wait_seconds(max(fail_samples)) if fail_samples else 0
 
     # 4. cleanup_seconds_estimate: max(test_06_cleanup) across all modes
     cleanup_samples: list[float] = []
-    for mode_cases in (ans_cases, skp_cases, wrg_cases):
-        if not mode_cases:
+    for mode_j in (answer_junit, skip_junit, wrong_junit):
+        if not mode_j:
             continue
-        cl_dur, cl_ok = _phase_duration(mode_cases, "test_cleanup", "test_06_cleanup")
+        cl_dur, cl_ok = _phase_entry_duration(_resolve_junit_phase(mode_j, "test_06_cleanup", "test_cleanup"))
         if cl_ok:
             cleanup_samples.append(cl_dur)
     cleanup_estimate = _to_wait_seconds(max(cleanup_samples)) if cleanup_samples else 0
@@ -719,6 +820,7 @@ def verify_task_live_junit(
 ) -> dict[str, Any]:
     """Run live 3-mode pytest --junitxml against Account B and return certified JUnit telemetry."""
     from agents.config import load_academy_session_config
+    from agents.pytest_runner import derive_task_session_seed
 
     academy_cfg = load_academy_session_config()
     env_base = {
@@ -732,6 +834,9 @@ def verify_task_live_junit(
             "AWS_SHARED_CREDENTIALS_FILE",
             "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
             "AWS_CONTAINER_CREDENTIALS_FULL_URI",
+            "AWS_GAME_SESSION_JSON",
+            "ANSWER_TEMPLATE_FILE",
+            "SKIP_ANSWER_TESTS",
         }
     }
     env_base.update(academy_cfg.to_env_dict())
@@ -744,12 +849,16 @@ def verify_task_live_junit(
         with tempfile.TemporaryDirectory(prefix=f"junit_{label}_") as tmpdir:
             junit_file = Path(tmpdir) / f"{label}.xml"
             env = dict(env_base)
+            env["AWS_GAME_SESSION_SEED"] = derive_task_session_seed(
+                task_dir.name, phase=label
+            )
             env.update(extra_env)
             subprocess.run(
                 [
                     python_bin,
                     "-m",
                     "pytest",
+                    "--import-mode=importlib",
                     str(task_dir),
                     "-v",
                     "--tb=short",
@@ -763,7 +872,7 @@ def verify_task_live_junit(
                 check=False,
             )
             if not junit_file.exists():
-                return {"total_duration_seconds": 0.0, "cases": {}}
+                return {"total_duration_seconds": 0.0, "cases": {}, "phases": {}}
             return parse_junit_xml(junit_file)
 
     ans_j = _run_mode({"SKIP_ANSWER_TESTS": "False"}, "answer")
@@ -999,7 +1108,7 @@ def _write_pack_outputs(
     if live_run_summary is not None:
         qa_payload["live_run"] = live_run_summary
     sanitized_json = sanitize_text(json.dumps(qa_payload, indent=2)) + "\n"
-    (report_dir / f"pack_verification_report_{game}.json").write_text(sanitized_json, encoding="utf-8")
+    _atomic_write_text(report_dir / f"pack_verification_report_{game}.json", sanitized_json)
 
     md_lines = [
         f"# Task Catalog & Verification Report (`{game}`)",
@@ -1035,9 +1144,9 @@ def _write_pack_outputs(
             f"(`{p.get('setup_seconds_estimate')}`) "
             f"| `{svcs}` | `{p.get('verification')}` |"
         )
-    (report_dir / f"pack_verification_report_{game}.md").write_text(
+    _atomic_write_text(
+        report_dir / f"pack_verification_report_{game}.md",
         sanitize_text("\n".join(md_lines) + "\n"),
-        encoding="utf-8",
     )
     return catalog
 

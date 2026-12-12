@@ -370,8 +370,19 @@ def extract_usage_from_result(result: Any) -> tuple[int, int, int, int]:
 
 _PRICING_MODEL_PATTERNS: list[tuple[str, str]] = [
     ("nova-2-lite", "Nova 2.0 Lite"),
+    ("nova-pro", "Nova Pro"),
+    ("nova-lite", "Nova Lite"),
+    ("nova-micro", "Nova Micro"),
     ("qwen3-coder-next", "Qwen3 Coder Next"),
     ("kimi-k3", "Kimi K3"),
+    ("claude-sonnet-4-5", "Claude Sonnet 4.5"),
+    ("claude-sonnet-4", "Claude Sonnet 4"),
+    ("claude-3-7-sonnet", "Claude 3.7 Sonnet"),
+    ("claude-3-5-sonnet", "Claude 3.5 Sonnet"),
+    ("claude-opus-4", "Claude Opus 4"),
+    ("claude-haiku-4-5", "Claude Haiku 4.5"),
+    ("claude-3-5-haiku", "Claude 3.5 Haiku"),
+    ("deepseek.r1", "DeepSeek-R1"),
 ]
 
 _EXCLUDED_USAGE_KEYWORDS = (
@@ -394,7 +405,7 @@ def _pricing_model_name(model_id: str) -> str | None:
     return None
 
 
-def _extract_usd_per_unit(product_item: dict[str, Any]) -> float | None:
+def _extract_usd_per_1m(product_item: dict[str, Any]) -> float | None:
     on_demand = product_item.get("terms", {}).get("OnDemand", {})
     for offer in on_demand.values():
         for dim in offer.get("priceDimensions", {}).values():
@@ -406,7 +417,10 @@ def _extract_usd_per_unit(product_item: dict[str, Any]) -> float | None:
             except (TypeError, ValueError):
                 continue
             if price > 0:
-                return price
+                unit = str(dim.get("unit", "")).strip().lower()
+                if "1m" in unit or "million" in unit or "1,000,000" in unit or "1000000" in unit:
+                    return round(price, 6)
+                return round(price * 1000.0, 6)
     return None
 
 
@@ -470,15 +484,12 @@ def _fetch_model_rates_from_pricing(
         if bucket is None:
             continue
 
-        usd_per_1k = _extract_usd_per_unit(item)
-        if usd_per_1k is None:
+        usd_per_1m = _extract_usd_per_1m(item)
+        if usd_per_1m is None:
             continue
-        usd_per_1m = round(usd_per_1k * 1000.0, 6)
 
         item_is_global = "global" in usagetype.lower()
         if item_is_global == is_global:
-            rates.setdefault(bucket, usd_per_1m)
-        elif not is_global and not item_is_global:
             rates.setdefault(bucket, usd_per_1m)
         else:
             fallback_rates.setdefault(bucket, usd_per_1m)
@@ -511,6 +522,33 @@ _FALLBACK_MODEL_RATES: tuple[tuple[str, ModelRates], ...] = (
         ),
     ),
     (
+        "nova-pro",
+        ModelRates(
+            input_per_1m=0.80,
+            output_per_1m=3.20,
+            cache_read_per_1m=0.20,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "nova-lite",
+        ModelRates(
+            input_per_1m=0.06,
+            output_per_1m=0.24,
+            cache_read_per_1m=0.015,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "nova-micro",
+        ModelRates(
+            input_per_1m=0.035,
+            output_per_1m=0.14,
+            cache_read_per_1m=0.00875,
+            source="fallback-static",
+        ),
+    ),
+    (
         "qwen3-coder-next",
         ModelRates(
             input_per_1m=0.50,
@@ -528,23 +566,128 @@ _FALLBACK_MODEL_RATES: tuple[tuple[str, ModelRates], ...] = (
             source="fallback-static",
         ),
     ),
+    (
+        "claude-opus",
+        ModelRates(
+            input_per_1m=15.0,
+            output_per_1m=75.0,
+            cache_read_per_1m=1.50,
+            cache_write_per_1m=18.75,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "claude-sonnet",
+        ModelRates(
+            input_per_1m=3.0,
+            output_per_1m=15.0,
+            cache_read_per_1m=0.30,
+            cache_write_per_1m=3.75,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "claude-3-5-sonnet",
+        ModelRates(
+            input_per_1m=3.0,
+            output_per_1m=15.0,
+            cache_read_per_1m=0.30,
+            cache_write_per_1m=3.75,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "claude-3-7-sonnet",
+        ModelRates(
+            input_per_1m=3.0,
+            output_per_1m=15.0,
+            cache_read_per_1m=0.30,
+            cache_write_per_1m=3.75,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "claude-haiku",
+        ModelRates(
+            input_per_1m=1.0,
+            output_per_1m=5.0,
+            cache_read_per_1m=0.10,
+            cache_write_per_1m=1.25,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "claude-3-5-haiku",
+        ModelRates(
+            input_per_1m=0.80,
+            output_per_1m=4.0,
+            cache_read_per_1m=0.08,
+            cache_write_per_1m=1.0,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "deepseek",
+        ModelRates(
+            input_per_1m=1.35,
+            output_per_1m=5.40,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "llama",
+        ModelRates(
+            input_per_1m=0.72,
+            output_per_1m=0.72,
+            source="fallback-static",
+        ),
+    ),
+    (
+        "titan-embed",
+        ModelRates(
+            input_per_1m=0.02,
+            output_per_1m=0.0,
+            source="fallback-static",
+        ),
+    ),
+)
+
+_CONSERVATIVE_UNPRICED_FALLBACK = ModelRates(
+    input_per_1m=5.0,
+    output_per_1m=25.0,
+    cache_read_per_1m=0.50,
+    cache_write_per_1m=6.25,
+    source="fallback-conservative",
 )
 
 
 def merge_fallback_rates(
     price_table: dict[str, ModelRates],
     model_ids: list[str] | tuple[str, ...],
+    *,
+    include_conservative_default: bool = True,
 ) -> dict[str, ModelRates]:
-    """Ensure known Bedrock models have fallback rates for budget enforcement if Pricing API failed."""
+    """Ensure Bedrock models have fallback rates for budget enforcement if Pricing API failed."""
     merged = dict(price_table)
     for model_id in model_ids:
         if not model_id or model_id in merged:
             continue
         lower = model_id.lower()
+        matched = False
         for needle, fallback in _FALLBACK_MODEL_RATES:
             if needle in lower:
                 merged[model_id] = fallback
+                matched = True
                 break
+        if not matched and include_conservative_default:
+            logger.warning(
+                "Using conservative fallback pricing ($%.2f/$%.2f per 1M tokens) for uncatalogued model '%s' "
+                "so budget enforcement remains fail-closed.",
+                _CONSERVATIVE_UNPRICED_FALLBACK.input_per_1m,
+                _CONSERVATIVE_UNPRICED_FALLBACK.output_per_1m,
+                model_id,
+            )
+            merged[model_id] = _CONSERVATIVE_UNPRICED_FALLBACK
     return merged
 
 
@@ -660,6 +803,59 @@ class UsageTracker:
             6,
         )
 
+    def budget_usd_subtotal(
+        self,
+        *,
+        fallback_rate: ModelRates = _CONSERVATIVE_UNPRICED_FALLBACK,
+    ) -> float:
+        """Return cumulative USD for budget enforcement, applying conservative fallback to any unpriced tokens."""
+        total = 0.0
+        for rec in self.records:
+            if rec.estimated_usd is not None:
+                total += rec.estimated_usd
+            elif rec.total_tokens > 0 or rec.input_tokens > 0 or rec.output_tokens > 0:
+                in_tok = rec.input_tokens
+                out_tok = rec.output_tokens
+                if in_tok == 0 and out_tok == 0 and rec.total_tokens > 0:
+                    in_tok = rec.total_tokens
+                total += (
+                    in_tok * fallback_rate.input_per_1m
+                    + out_tok * fallback_rate.output_per_1m
+                    + rec.cache_read_tokens * fallback_rate.cache_read_per_1m
+                    + rec.cache_write_tokens * fallback_rate.cache_write_per_1m
+                ) / 1_000_000.0
+        return round(total, 6)
+
+    def record_embedding_call(
+        self,
+        *,
+        task_id: str,
+        model_id: str,
+        input_tokens: int,
+        phase: str = "embedding",
+    ) -> UsageRecord:
+        """Record a Bedrock embedding invocation for token and budget accounting."""
+        in_tok = max(0, int(input_tokens))
+        estimated_usd: float | None = None
+        if model_id in self._price_per_million:
+            r = self._price_per_million[model_id]
+            estimated_usd = round((in_tok * r.input_per_1m) / 1_000_000.0, 6)
+        rec = UsageRecord(
+            timestamp=datetime.now(timezone.utc).isoformat(),
+            task_id=task_id,
+            role="embedder",
+            phase=phase,
+            attempt=1,
+            model_id=model_id,
+            input_tokens=in_tok,
+            output_tokens=0,
+            total_tokens=in_tok,
+            cycles=1,
+            estimated_usd=estimated_usd,
+        )
+        self.records.append(rec)
+        return rec
+
     def summary(self) -> dict[str, Any]:
         """Aggregate token usage, calls, priced subtotal, and unpriced models."""
         by_role: dict[str, dict[str, Any]] = {}
@@ -738,5 +934,5 @@ class UsageTracker:
             },
             "records": [asdict(r) for r in self.records],
         }
-        out_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        _atomic_write_json(out_path, payload)
         return out_path

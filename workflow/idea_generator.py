@@ -26,15 +26,15 @@ logger = logging.getLogger(__name__)
 _VALID_ARCHETYPES: tuple[str, ...] = ("create", "modify", "debug")
 
 _TOPIC_SYNONYMS: dict[str, tuple[str, ...]] = {
-    "nacl": ("nacl", "network acl", "network-acl", "networkacl", "network_acl"),
-    "network acl": ("nacl", "network acl", "network-acl", "networkacl", "network_acl"),
+    "nacl": ("nacl", "nacls", "network acl", "network-acl", "networkacl", "network_acl"),
+    "network acl": ("nacl", "nacls", "network acl", "network-acl", "networkacl", "network_acl"),
     "sg": ("security group", "security-group", "securitygroup", "security_group"),
     "security group": ("security group", "security-group", "securitygroup", "security_group"),
     "igw": ("internet gateway", "internet-gateway", "internetgateway", "igw"),
     "nat": ("nat gateway", "nat-gateway", "natgateway"),
-    "route table": ("route table", "route-table", "routetable", "route_table", "routing"),
-    "route-table": ("route table", "route-table", "routetable", "route_table", "routing"),
-    "vpc": ("vpc", "subnet", "cidr", "route table", "nacl", "network acl", "internet gateway", "security group"),
+    "route table": ("route table", "route-table", "routetable", "route_table"),
+    "route-table": ("route table", "route-table", "routetable", "route_table"),
+    "vpc": ("vpc", "cidr", "route table", "nacl", "network acl", "internet gateway", "vpc peering", "vpc endpoint"),
     "subnet": ("subnet", "subnets", "public subnet", "private subnet"),
     "dlq": ("dlq", "dead-letter", "dead letter"),
     "ddb": ("dynamodb", "dynamo"),
@@ -44,27 +44,33 @@ _TOPIC_SYNONYMS: dict[str, tuple[str, ...]] = {
     "eb": ("eventbridge", "event bridge"),
     "alb": ("application load balancer", "load balancer", "elbv2", "alb"),
     "nlb": ("network load balancer", "load balancer", "elbv2", "nlb"),
-    "ec2": ("ec2", "instance", "ami", "ebs"),
+    "ec2": ("ec2", "amazon ec2", "ec2 instance", "ami", "ebs", "launch template"),
 }
 
 _DIRECTION_STOPWORDS: frozenset[str] = frozenset(
     {
-        "about", "academy", "advanced", "also", "and", "any", "are", "aws",
+        "about", "academy", "access", "advanced", "also", "and", "any", "are", "avoid", "aws",
         "basic", "beginner", "build", "can", "challenge", "cloud", "concept",
-        "concepts", "configure", "create", "debug", "direction", "directions",
-        "each", "easy", "engaging", "exercise", "exercises", "fast", "feature",
+        "concepts", "configuration", "configure", "create", "database", "debug", "direction", "directions",
+        "each", "easy", "engaging", "except", "exclude", "exercise", "exercises", "fast", "feature",
         "features", "fix", "focus", "for", "from", "fun", "game", "generate",
         "give", "guided", "hands", "hard", "have", "how", "idea", "ideas",
         "initial", "interactive", "intermediate", "into", "lab", "labs",
-        "learn", "learner", "like", "make", "mission", "missions", "modify",
-        "more", "must", "need", "new", "only", "please", "practice", "real",
-        "realistic", "related", "resource", "resources", "rule", "rules",
-        "scenario", "scenarios", "service", "services", "short", "should",
-        "simple", "some", "student",
+        "learn", "learner", "like", "logging", "make", "management", "mission", "missions", "modify",
+        "monitoring", "more", "must", "need", "networking", "never", "new", "not", "only", "please",
+        "policy", "practice", "real", "realistic", "related", "resource", "resources", "rule", "rules",
+        "scenario", "scenarios", "security", "service", "services", "short", "should",
+        "simple", "some", "storage", "strictly", "student",
         "students", "such", "task", "tasks", "that", "the", "their", "them",
         "this", "topic", "topics", "troubleshoot", "troubleshooting", "use",
-        "using", "want", "with", "work", "you", "your",
+        "using", "want", "with", "without", "work", "you", "your",
     }
+)
+
+_NEGATED_CLAUSE_RE = re.compile(
+    r"\b(?:avoid|exclude|excluding|without|never\s+use|do\s+not\s+(?:use|include|cover)|not|no)\s+"
+    r"([a-z0-9][a-z0-9_-]*(?:\s+(?:or|and)\s+[a-z0-9][a-z0-9_-]*)*)",
+    re.IGNORECASE,
 )
 
 
@@ -93,8 +99,11 @@ def _expand_topic_terms(term: str) -> tuple[str, ...]:
     if not norm:
         return ()
     variants = {norm, norm.replace("-", " "), norm.replace("_", " "), norm.replace(" ", "")}
-    for key in (norm, norm.replace("-", " "), norm.replace("_", " ")):
-        if key in _TOPIC_SYNONYMS:
+    singular = norm[:-1] if len(norm) > 3 and norm.endswith("s") and not norm.endswith("ss") else ""
+    if singular:
+        variants.add(singular)
+    for key in (norm, norm.replace("-", " "), norm.replace("_", " "), singular):
+        if key and key in _TOPIC_SYNONYMS:
             variants.update(_TOPIC_SYNONYMS[key])
     return tuple(sorted(v for v in variants if v))
 
@@ -115,17 +124,15 @@ def _candidate_search_blob(candidate: AwsTaskConcept) -> str:
 
 def _term_matches_blob(term: str, blob: str) -> bool:
     for variant in _expand_topic_terms(term):
-        if len(variant) <= 3:
-            if re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])", blob):
-                return True
-        else:
-            if variant in blob:
-                return True
+        if re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])", blob):
+            return True
     return False
 
 
 def _extract_direction_keywords(direction: str) -> tuple[str, ...]:
-    tokens = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", direction.lower())
+    # Strip negated clauses (e.g. "avoid Lambda", "not RDS") so excluded topics never count as positive matches.
+    positive_text = _NEGATED_CLAUSE_RE.sub(" ", direction.lower())
+    tokens = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", positive_text)
     keywords: list[str] = []
     seen: set[str] = set()
     for tok in tokens:
@@ -145,30 +152,50 @@ def check_direction_alignment(
     focus_services: tuple[str, ...] = (),
     direction: str = "",
 ) -> tuple[bool, str]:
-    """Verify candidate concept matches instructor focus services or direction keywords."""
+    """Verify candidate concept matches instructor focus services and direction keywords."""
     if not focus_services and not direction.strip():
         return True, ""
     blob = _candidate_search_blob(candidate)
     if focus_services:
-        for svc in focus_services:
-            if _term_matches_blob(svc, blob):
-                return True, ""
-        return (
-            False,
-            f"candidate '{candidate.concept}' does not cover any requested focus service/topic "
-            f"({', '.join(focus_services)})",
-        )
-    keywords = _extract_direction_keywords(direction)
-    if not keywords:
-        return True, ""
-    for kw in keywords:
-        if _term_matches_blob(kw, blob):
-            return True, ""
-    return (
-        False,
-        f"candidate '{candidate.concept}' does not align with instructor direction keywords "
-        f"({', '.join(keywords[:8])})",
-    )
+        if not any(_term_matches_blob(svc, blob) for svc in focus_services):
+            return (
+                False,
+                f"candidate '{candidate.concept}' does not cover any requested focus service/topic "
+                f"({', '.join(focus_services)})",
+            )
+    if direction.strip():
+        keywords = _extract_direction_keywords(direction)
+        if keywords and not any(_term_matches_blob(kw, blob) for kw in keywords):
+            return (
+                False,
+                f"candidate '{candidate.concept}' does not align with instructor direction keywords "
+                f"({', '.join(keywords[:8])})",
+            )
+    return True, ""
+
+
+def _infer_task_dir_archetype(task_dir: Path) -> str:
+    meta_path = task_dir / "metadata.json"
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            ttype = str(meta.get("task_type") or "").strip().lower()
+            if ttype in _VALID_ARCHETYPES:
+                return ttype
+        except Exception:
+            pass
+    sess_path = task_dir / "session.json"
+    if sess_path.exists():
+        try:
+            data = json.loads(sess_path.read_text(encoding="utf-8"))
+            ttype = str(data.get("task_type") or "").strip().lower()
+            if ttype in _VALID_ARCHETYPES:
+                return ttype
+            if str(data.get("answer_mode") or "").strip().lower() == "update_setup":
+                return "debug" if (task_dir / "test_04_challenge.py").exists() else "modify"
+        except Exception:
+            pass
+    return "create"
 
 
 def _compute_archetype_coverage(
@@ -187,19 +214,17 @@ def _compute_archetype_coverage(
                 counts[ttype] += 1
             else:
                 counts["create"] += 1
+    seen_dirs: set[Path] = set()
     for root in extra_task_roots:
         if not root.is_dir():
             continue
-        for sess_path in root.glob("*/*/session.json"):
-            try:
-                data = json.loads(sess_path.read_text(encoding="utf-8"))
-                ttype = str(data.get("task_type") or "create").strip().lower()
-                if ttype in counts:
-                    counts[ttype] += 1
-                else:
-                    counts["create"] += 1
-            except Exception:
-                counts["create"] += 1
+        for pattern in ("*/session.json", "*/*/session.json"):
+            for sess_path in root.glob(pattern):
+                tdir = sess_path.parent.resolve()
+                if tdir in seen_dirs:
+                    continue
+                seen_dirs.add(tdir)
+                counts[_infer_task_dir_archetype(tdir)] += 1
     return counts
 
 

@@ -4,12 +4,16 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
+import shutil
 import tempfile
 
 from agents.config import PATHS
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_BASELINE_LESSONS: tuple[tuple[str, str], ...] = (
     (
@@ -200,7 +204,16 @@ class TaskLessonsMemory:
             return
         try:
             payload = json.loads(self.memory_file.read_text(encoding="utf-8"))
-        except Exception:
+        except json.JSONDecodeError as exc:
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+            backup = self.memory_file.with_name(f"{self.memory_file.name}.corrupt.{stamp}")
+            try:
+                shutil.copy2(self.memory_file, backup)
+                logger.warning("Backed up corrupted lessons memory to %s (%s)", backup, exc)
+            except OSError:
+                pass
+            return
+        except OSError:
             return
         raw_items = payload.get("lessons", []) if isinstance(payload, dict) else []
         loaded: list[LessonEntry] = []

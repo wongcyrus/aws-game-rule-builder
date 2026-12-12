@@ -245,28 +245,42 @@ def list_active_game_stacks(
     prefix: str = "aws-game-",
     session_config: AwsAcademySessionConfig | None = None,
 ) -> list[str]:
-    """List non-deleted CloudFormation stack names matching prefix in Account B."""
+    """List non-deleted CloudFormation stack names matching prefix in Account B (paginated)."""
     cfn = _cfn_client(session_config)
+    status_filter = [
+        "CREATE_IN_PROGRESS",
+        "CREATE_FAILED",
+        "CREATE_COMPLETE",
+        "ROLLBACK_IN_PROGRESS",
+        "ROLLBACK_FAILED",
+        "ROLLBACK_COMPLETE",
+        "DELETE_IN_PROGRESS",
+        "DELETE_FAILED",
+        "UPDATE_IN_PROGRESS",
+        "UPDATE_COMPLETE_CLEANUP_IN_PROGRESS",
+        "UPDATE_COMPLETE",
+        "UPDATE_FAILED",
+        "UPDATE_ROLLBACK_IN_PROGRESS",
+        "UPDATE_ROLLBACK_FAILED",
+        "UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS",
+        "UPDATE_ROLLBACK_COMPLETE",
+    ]
+    matched: list[str] = []
+    next_token: str | None = None
     try:
-        summaries = cfn.list_stacks(
-            StackStatusFilter=[
-                "CREATE_IN_PROGRESS",
-                "CREATE_FAILED",
-                "CREATE_COMPLETE",
-                "ROLLBACK_IN_PROGRESS",
-                "ROLLBACK_FAILED",
-                "ROLLBACK_COMPLETE",
-                "DELETE_IN_PROGRESS",
-                "DELETE_FAILED",
-                "UPDATE_IN_PROGRESS",
-                "UPDATE_COMPLETE",
-            ]
-        ).get("StackSummaries", [])
-        return [
-            str(s["StackName"])
-            for s in summaries
-            if str(s.get("StackName", "")).startswith(prefix)
-        ]
+        while True:
+            kwargs: dict[str, Any] = {"StackStatusFilter": status_filter}
+            if next_token:
+                kwargs["NextToken"] = next_token
+            resp = cfn.list_stacks(**kwargs)
+            for summary in resp.get("StackSummaries", []):
+                name = str(summary.get("StackName", ""))
+                if name.startswith(prefix):
+                    matched.append(name)
+            next_token = resp.get("NextToken")
+            if not next_token:
+                break
+        return matched
     except ClientError as exc:
         if is_expired_token_error(exc):
             raise SessionExpiredError(

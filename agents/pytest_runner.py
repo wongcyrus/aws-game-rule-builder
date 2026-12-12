@@ -67,8 +67,12 @@ def _parse_skip_answer_junit(junit_path: Path) -> tuple[bool, bool, bool, int]:
     """Return (test_03_skipped, test_05_failed, test_06_failed, testcase_count) from JUnit XML."""
     tree = ET.parse(junit_path)
     root = tree.getroot()
+    setup_failed = False
     test_03_skipped = False
+    test_04_failed = False
+    test_05_ran = False
     test_05_failed = False
+    test_06_ran = False
     test_06_failed = False
     testcase_count = 0
 
@@ -88,26 +92,79 @@ def _parse_skip_answer_junit(junit_path: Path) -> tuple[bool, bool, bool, int]:
             testcase.find("failure") is not None or testcase.find("error") is not None
         )
         has_skipped = testcase.find("skipped") is not None
+        if ("test_01_setup" in context or "test_02_ready" in context) and has_failure_or_error:
+            setup_failed = True
         if "test_03_answer" in context and has_skipped:
             test_03_skipped = True
-        if ("test_04_challenge" in context or "test_05_check" in context) and has_failure_or_error:
-            test_05_failed = True
-        if "test_06_cleanup" in context and has_failure_or_error:
-            test_06_failed = True
+        if "test_04_challenge" in context and has_failure_or_error:
+            test_04_failed = True
+        if "test_05_check" in context:
+            test_05_ran = True
+            if has_failure_or_error:
+                test_05_failed = True
+        if "test_06_cleanup" in context:
+            test_06_ran = True
+            if has_failure_or_error or has_skipped:
+                test_06_failed = True
 
-    return test_03_skipped, test_05_failed, test_06_failed, testcase_count
+    # A test_04_challenge crash must NEVER mask a test_05_check that falsely PASSED;
+    # a setup/ready failure also invalidates the skip-answer verdict.
+    effective_05_failed = (
+        (test_05_failed or (not test_05_ran and test_04_failed)) and not setup_failed
+    )
+    return test_03_skipped, effective_05_failed, test_06_failed, testcase_count
+
+
+def _junit_has_cleanup_passed(junit_path: Path | None) -> bool | None:
+    """Return True if test_06_cleanup ran and passed in JUnit XML, False if missing/failed, None if no XML."""
+    if junit_path is None or not junit_path.exists():
+        return None
+    try:
+        tree = ET.parse(junit_path)
+    except Exception:
+        return None
+    root = tree.getroot()
+    saw_any = False
+    saw_cleanup = False
+    for tc in root.iter("testcase"):
+        saw_any = True
+        ctx = " ".join(
+            filter(None, [tc.attrib.get("file"), tc.attrib.get("classname"), tc.attrib.get("name")])
+        )
+        if "test_06_cleanup" in ctx:
+            saw_cleanup = True
+            if tc.find("failure") is not None or tc.find("error") is not None or tc.find("skipped") is not None:
+                return False
+    if not saw_any:
+        return None
+    return saw_cleanup
 
 
 def _parse_skip_answer_raw_output(raw_output: str) -> tuple[bool, bool, bool]:
     """Fallback parser for skip-answer pytest stdout/stderr (line-scoped; never crosses newlines)."""
+    setup_failed = bool(
+        re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_0(?:1_setup|2_ready)\.py(?:::|\b)", raw_output)
+        or re.search(r"test_0(?:1_setup|2_ready)\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output)
+    )
     test_03_skipped = bool(
         re.search(r"test_03_answer\.py::[^\n]*[ \t]+SKIPPED\b", raw_output)
         or re.search(r"(?m)^SKIPPED[ \t]+[^\n]*test_03_answer\.py(?:::|\b)", raw_output)
         or re.search(r"SKIPPED[ \t]*\([^)\n]*answer[^)\n]*\)", raw_output, re.IGNORECASE)
     )
-    test_05_failed = bool(
-        re.search(r"(?m)^FAILED[ \t]+[^\n]*test_0(?:4_challenge|5_check)\.py(?:::|\b)", raw_output)
-        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*[ \t]+FAILED\b", raw_output)
+    test_05_passed = bool(
+        re.search(r"test_05_check\.py::[^\n]*[ \t]+PASSED\b", raw_output)
+    )
+    test_05_failed_direct = bool(
+        re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_05_check\.py(?:::|\b)", raw_output)
+        or re.search(r"test_05_check\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output)
+    )
+    test_04_failed = bool(
+        re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_04_challenge\.py(?:::|\b)", raw_output)
+        or re.search(r"test_04_challenge\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output)
+    )
+    test_05_failed = (
+        (test_05_failed_direct or (not test_05_passed and test_04_failed))
+        and not setup_failed
     )
     test_06_failed = bool(
         re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_06_cleanup\.py(?:::|\b)", raw_output)
@@ -133,9 +190,14 @@ def _parse_wrong_answer_junit(junit_path: Path) -> tuple[bool, bool, bool, int]:
     """Return (test_03_passed, test_05_failed, test_06_passed, testcase_count) from JUnit XML."""
     tree = ET.parse(junit_path)
     root = tree.getroot()
-    test_03_passed = False
+    setup_failed = False
+    test_03_saw = False
+    test_03_all_passed = True
+    test_04_failed = False
+    test_05_ran = False
     test_05_failed = False
-    test_06_passed = False
+    test_06_saw = False
+    test_06_all_passed = True
     testcase_count = 0
 
     for testcase in root.iter("testcase"):
@@ -155,27 +217,60 @@ def _parse_wrong_answer_junit(junit_path: Path) -> tuple[bool, bool, bool, int]:
         )
         has_skipped = testcase.find("skipped") is not None
         passed_case = not has_failure_or_error and not has_skipped
-        if "test_03_answer" in context and passed_case:
-            test_03_passed = True
-        if ("test_04_challenge" in context or "test_05_check" in context) and has_failure_or_error:
-            test_05_failed = True
-        if "test_06_cleanup" in context and passed_case:
-            test_06_passed = True
+        if ("test_01_setup" in context or "test_02_ready" in context) and has_failure_or_error:
+            setup_failed = True
+        if "test_03_answer" in context:
+            test_03_saw = True
+            if not passed_case:
+                test_03_all_passed = False
+        if "test_04_challenge" in context and has_failure_or_error:
+            test_04_failed = True
+        if "test_05_check" in context:
+            test_05_ran = True
+            if has_failure_or_error:
+                test_05_failed = True
+        if "test_06_cleanup" in context:
+            test_06_saw = True
+            if not passed_case:
+                test_06_all_passed = False
 
-    return test_03_passed, test_05_failed, test_06_passed, testcase_count
+    test_03_passed = test_03_saw and test_03_all_passed and not setup_failed
+    effective_05_failed = (
+        (test_05_failed or (not test_05_ran and test_04_failed)) and not setup_failed
+    )
+    test_06_passed = test_06_saw and test_06_all_passed
+    return test_03_passed, effective_05_failed, test_06_passed, testcase_count
 
 
 def _parse_wrong_answer_raw_output(raw_output: str) -> tuple[bool, bool, bool]:
     """Fallback parser for wrong-answer pytest stdout/stderr (line-scoped; never crosses newlines)."""
-    test_03_passed = bool(
-        re.search(r"test_03_answer\.py::[^\n]*[ \t]+PASSED\b", raw_output)
+    setup_failed = bool(
+        re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_0(?:1_setup|2_ready)\.py(?:::|\b)", raw_output)
+        or re.search(r"test_0(?:1_setup|2_ready)\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output)
     )
-    test_05_failed = bool(
-        re.search(r"(?m)^FAILED[ \t]+[^\n]*test_0(?:4_challenge|5_check)\.py(?:::|\b)", raw_output)
-        or re.search(r"test_0(?:4_challenge|5_check)\.py::[^\n]*[ \t]+FAILED\b", raw_output)
+    test_03_passed = (
+        bool(re.search(r"test_03_answer\.py::[^\n]*[ \t]+PASSED\b", raw_output))
+        and not bool(re.search(r"test_03_answer\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output))
+        and not setup_failed
     )
-    test_06_passed = bool(
-        re.search(r"test_06_cleanup\.py::[^\n]*[ \t]+PASSED\b", raw_output)
+    test_05_passed = bool(
+        re.search(r"test_05_check\.py::[^\n]*[ \t]+PASSED\b", raw_output)
+    )
+    test_05_failed_direct = bool(
+        re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_05_check\.py(?:::|\b)", raw_output)
+        or re.search(r"test_05_check\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output)
+    )
+    test_04_failed = bool(
+        re.search(r"(?m)^(?:FAILED|ERROR)[ \t]+[^\n]*test_04_challenge\.py(?:::|\b)", raw_output)
+        or re.search(r"test_04_challenge\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output)
+    )
+    test_05_failed = (
+        (test_05_failed_direct or (not test_05_passed and test_04_failed))
+        and not setup_failed
+    )
+    test_06_passed = (
+        bool(re.search(r"test_06_cleanup\.py::[^\n]*[ \t]+PASSED\b", raw_output))
+        and not bool(re.search(r"test_06_cleanup\.py::[^\n]*[ \t]+(?:FAILED|ERROR)\b", raw_output))
     )
     return test_03_passed, test_05_failed, test_06_passed
 
@@ -296,10 +391,36 @@ def run_task_pytest(
         env.pop("SKIP_ANSWER_TESTS", None)
         env.pop("ANSWER_TEMPLATE_FILE", None)
 
+    tmp_log = tempfile.NamedTemporaryFile(
+        prefix=f"{prefix}out_", suffix=".log", mode="w+", encoding="utf-8", delete=False
+    )
+    log_path = Path(tmp_log.name)
+
+    def _read_proc_output(proc_obj: Any) -> str:
+        try:
+            tmp_log.flush()
+        except Exception:
+            pass
+        try:
+            tmp_log.close()
+        except Exception:
+            pass
+        file_out = log_path.read_text(encoding="utf-8", errors="replace") if log_path.exists() else ""
+        if file_out:
+            return file_out
+        if hasattr(proc_obj, "communicate"):
+            try:
+                comm_out, _ = proc_obj.communicate()
+                return comm_out or ""
+            except Exception:
+                return ""
+        return ""
+
     try:
+        # Redirect stdout/stderr directly to a temp file so output >64 KB never deadlocks a PIPE.
         proc = subprocess.Popen(
             cmd,
-            stdout=subprocess.PIPE,
+            stdout=tmp_log,
             stderr=subprocess.STDOUT,
             text=True,
             env=env,
@@ -314,19 +435,18 @@ def run_task_pytest(
                 raise WorkflowStopRequested("Workflow stop requested during pytest execution")
             if time.monotonic() > deadline:
                 _terminate_process_group(proc)
-                output, _ = proc.communicate()
-                _save_test_output(task_dir, output or "", skip_answer, wrong_answer=wrong_answer)
+                output = _read_proc_output(proc)
+                _save_test_output(task_dir, output, skip_answer, wrong_answer=wrong_answer)
                 return TestResult(
                     is_valid=False,
                     reason=f"Pytest timed out after {timeout_seconds}s",
                     task_id=task_id,
                     task_directory=str(task_dir),
-                    raw_output=output or "",
+                    raw_output=output,
                 )
             time.sleep(0.25)
 
-        output, _ = proc.communicate()
-        output = output or ""
+        output = _read_proc_output(proc)
         _save_test_output(task_dir, output, skip_answer, wrong_answer=wrong_answer)
 
         if any(code in output for code in EXPIRED_TOKEN_CODES):
@@ -338,6 +458,10 @@ def run_task_pytest(
             test_03_skipped, test_05_failed, test_06_failed = _detect_skip_answer_outcome(
                 junit_path, output
             )
+            if (task_dir / "test_06_cleanup.py").exists():
+                cleanup_ok = _junit_has_cleanup_passed(junit_path)
+                if cleanup_ok is False:
+                    test_06_failed = True
             passed = test_03_skipped and test_05_failed and not test_06_failed
             if passed:
                 reason = (
@@ -407,5 +531,11 @@ def run_task_pytest(
             junit_summary=junit_summary,
         )
     finally:
+        try:
+            tmp_log.close()
+        except Exception:
+            pass
+        if log_path.exists():
+            log_path.unlink(missing_ok=True)
         if junit_path is not None and junit_path.exists():
             junit_path.unlink(missing_ok=True)

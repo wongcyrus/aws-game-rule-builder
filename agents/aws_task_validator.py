@@ -1,5 +1,6 @@
 """Pure-Python validator for stateful Python + CloudFormation AWS game tasks."""
 import ast
+import difflib
 import json
 import re
 from pathlib import Path
@@ -9,7 +10,7 @@ import botocore
 import botocore.session
 import cfnlint
 import cfnlint.decode.cfn_yaml
-from jinja2 import Environment, Template, TemplateSyntaxError
+from jinja2 import Environment, StrictUndefined, Template, TemplateSyntaxError
 from strands import tool
 
 from agents.academy_policy import ALLOWED_REGIONS, check_academy_cfn_policy
@@ -21,7 +22,9 @@ _JINJA_FUNC_RE = re.compile(r"\{\{\s*([a-zA-Z0-9_]+)\([^)]*\)\s*\}\}")
 _JINJA_VAR_RE = re.compile(r"\{\{\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\}\}")
 _CFN_TAG_SPACING_RE = re.compile(r":!(Ref|GetAtt|Sub|Join|If|Select|Split|Base64)\b")
 _FAKE_AMI_RE = re.compile(r"\bami-(?:0abcdef|12345|012345|xxxxxxxx)[0-9a-zA-Z]*\b", re.IGNORECASE)
-_JSON_INPUT_KEY_RE = re.compile(r"""\bjson_input\[['"]([a-zA-Z0-9_]+)['"]\]""")
+_JSON_INPUT_KEY_RE = re.compile(
+    r"""\bjson_input(?:\[['"]([a-zA-Z0-9_]+)['"]\]|\.get\(\s*['"]([a-zA-Z0-9_]+)['"])"""
+)
 _TEST_HARNESS_REF_RE = re.compile(
     r"\btest_0[1-6]_[a-z_]+\.py\b|\b(?:deploy_setup|wait_setup_ready|deploy_answer|delete_task_stacks)\b|"
     r"\b(?:setup|answer|wrong_answer)\.cfn\.yaml\b|\bsession\.json\b|\banswer_stack_name\b|\bpytest\b",
@@ -43,7 +46,9 @@ _HARDCODED_AWS_ID_RE = re.compile(
     re.IGNORECASE,
 )
 _HARDCODED_IAM_ROLE_ARN_RE = re.compile(r"arn:aws[a-z-]*:iam::[^\"'\s]*:role/", re.IGNORECASE)
-_AWS_REGION_INPUT_RE = re.compile(r"""json_input\[['"]aws_region['"]\]""")
+_AWS_REGION_INPUT_RE = re.compile(
+    r"""json_input(?:\[['"]aws_region['"]\]|\.get\(\s*['"]aws_region['"])"""
+)
 _CROSS_TASK_DIR_RE = re.compile(r"(?:\.\./|tests/game\d+/)")
 _TASK_ID_TOKEN_RE = re.compile(r"\b(\d{3}_[a-z][a-z0-9_]{3,})\b")
 _CFN_IMPORT_VALUE_RE = re.compile(r"(?:!ImportValue\b|Fn::ImportValue\b)")
@@ -314,11 +319,16 @@ def _normalize_cfn_tag_spacing(cfn_path: Path) -> str:
     return normalized
 
 
+def _extract_json_input_keys(source: str) -> set[str]:
+    """Extract all session.json key names accessed via json_input['k'] or json_input.get('k')."""
+    return {m1 or m2 for m1, m2 in _JSON_INPUT_KEY_RE.findall(source) if (m1 or m2)}
+
+
 def _validate_session_key_references(py_path: Path, session_keys: set[str]) -> list[str]:
-    """Ensure every literal json_input['key'] in Python tests exists in session.json or built-ins."""
+    """Ensure every literal json_input['key'] / json_input.get('key') exists in session.json or built-ins."""
     source = py_path.read_text(encoding="utf-8")
     allowed = session_keys | _BUILTIN_SESSION_KEYS
-    missing = sorted({k for k in _JSON_INPUT_KEY_RE.findall(source) if k not in allowed})
+    missing = sorted({k for k in _extract_json_input_keys(source) if k not in allowed})
     if not missing:
         return []
     return [
@@ -422,7 +432,12 @@ def _validate_instruction_md(instruction_path: Path, session_data: dict[str, Any
     return errors
 
 
-_CHALLENGE_FORBIDDEN_VAR_PREFIXES: tuple[str, ...] = ("wrong_",)
+_CHALLENGE_FORBIDDEN_VAR_PREFIXES: tuple[str, ...] = (
+    "wrong_",
+    "decoy_",
+    "broken_",
+    "bad_",
+)
 _CHALLENGE_INTERNAL_VAR_PREFIXES: tuple[str, ...] = (
     "challenge_",
     "wrong_",
@@ -430,19 +445,27 @@ _CHALLENGE_INTERNAL_VAR_PREFIXES: tuple[str, ...] = (
     "broken_",
     "bad_",
 )
+_CHALLENGE_FORBIDDEN_LITERAL_RE = re.compile(
+    r"\b(?:wrong|decoy|broken|bad)_[a-zA-Z0-9_]+\b"
+)
 
 
 def _validate_challenge_md(
-    challenge_path: Path, instruction_path: Path, session_data: dict[str, Any]
+    challenge_path: Path,
+    instruction_path: Path,
+    session_data: dict[str, Any],
+    *,
+    check_path: Path | None = None,
 ) -> list[str]:
-    """Validate optional challenge.md (100% marks brief) for fairness, zero leaks, and distinctness."""
+    """Validate challenge.md (100% marks brief) for fairness, zero leaks, strict Jinja render, and distinctness."""
     raw_text = challenge_path.read_text(encoding="utf-8")
     stripped = raw_text.strip()
     if not stripped:
         return ["challenge.md is empty"]
 
     errors: list[str] = []
-    errors.extend(_validate_jinja_syntax(challenge_path))
+    jinja_syntax_errors = _validate_jinja_syntax(challenge_path)
+    errors.extend(jinja_syntax_errors)
 
     harness_match = _TEST_HARNESS_REF_RE.search(raw_text)
     if harness_match:
@@ -473,7 +496,10 @@ def _validate_challenge_md(
     allowed_vars = set(session_data.keys()) | _BUILTIN_SESSION_KEYS
     referenced_vars = set(_JINJA_VAR_RE.findall(raw_text))
     for var_name in sorted(referenced_vars):
-        if var_name.startswith(_CHALLENGE_FORBIDDEN_VAR_PREFIXES) or var_name == "answer_stack_name":
+        if var_name.startswith(_CHALLENGE_FORBIDDEN_VAR_PREFIXES) or var_name in {
+            "stack_name",
+            "answer_stack_name",
+        }:
             errors.append(
                 f"challenge.md must not leak internal fixture variable '{{{{{var_name}}}}}'"
             )
@@ -482,14 +508,53 @@ def _validate_challenge_md(
                 f"challenge.md references undefined session.json variable '{{{{{var_name}}}}}'"
             )
 
-    if re.search(r"\bwrong_[a-zA-Z0-9_]+\b", raw_text):
+    # Render strictly with StrictUndefined so undefined vars inside filters/expressions (e.g. {{ missing | upper }}) are caught.
+    if not jinja_syntax_errors:
+        strict_env = Environment(undefined=StrictUndefined)
+        try:
+            rendered = strict_env.from_string(raw_text).render(**_dummy_session_context(session_data))
+            if "{{" in rendered or "}}" in rendered:
+                errors.append(
+                    "challenge.md leaves unrendered Jinja braces ('{{' or '}}') after rendering"
+                )
+        except Exception as exc:
+            errors.append(f"challenge.md Jinja2 render error (undefined variable or expression): {exc}")
+
+    forbidden_lit = _CHALLENGE_FORBIDDEN_LITERAL_RE.search(raw_text)
+    if forbidden_lit:
         errors.append(
-            "challenge.md must not reference internal 'wrong_*' fixture names or placeholders"
+            f"challenge.md must not reference internal 'wrong_*'/'decoy_*'/'broken_*'/'bad_*' fixture name or placeholder '{forbidden_lit.group(0)}'"
         )
 
-    for key in session_data:
-        if key in _BUILTIN_SESSION_KEYS or key.startswith(_CHALLENGE_INTERNAL_VAR_PREFIXES):
-            continue
+    # Fairness: require every student-facing variable actually asserted in test_05_check.py
+    # (including challenge_* keys UNLESS test_04_challenge.py injects them automatically at check time,
+    # and always excluding forbidden internal fixture prefixes).
+    resolved_check = check_path if check_path is not None else (challenge_path.parent / "test_05_check.py")
+    if resolved_check.exists():
+        check_keys = _extract_json_input_keys(resolved_check.read_text(encoding="utf-8"))
+        challenge_py = challenge_path.parent / "test_04_challenge.py"
+        challenge_injected = (
+            _extract_json_input_keys(challenge_py.read_text(encoding="utf-8"))
+            if challenge_py.exists()
+            else set()
+        )
+        required_keys = [
+            k
+            for k in session_data
+            if k in check_keys
+            and k not in _BUILTIN_SESSION_KEYS
+            and not k.startswith(_CHALLENGE_FORBIDDEN_VAR_PREFIXES)
+            and not (k.startswith("challenge_") and k in challenge_injected)
+        ]
+    else:
+        required_keys = [
+            k
+            for k in session_data
+            if k not in _BUILTIN_SESSION_KEYS
+            and not k.startswith(_CHALLENGE_INTERNAL_VAR_PREFIXES)
+        ]
+
+    for key in required_keys:
         if not re.search(rf"\{{\{{\s*{re.escape(key)}\s*\}}\}}", raw_text):
             errors.append(
                 f"challenge.md must include required session variable '{{{{{key}}}}}' so students can earn 100% marks fairly"
@@ -498,7 +563,10 @@ def _validate_challenge_md(
     if instruction_path.exists():
         norm_ch = re.sub(r"\s+", " ", stripped)
         norm_inst = re.sub(r"\s+", " ", instruction_path.read_text(encoding="utf-8").strip())
-        if norm_ch == norm_inst:
+        if norm_ch == norm_inst or (
+            len(norm_inst) >= 80
+            and difflib.SequenceMatcher(None, norm_ch, norm_inst).ratio() >= 0.90
+        ):
             errors.append(
                 "challenge.md must be distinct from instruction.md (concise 100%-marks brief without step-by-step guide spoilers)"
             )
@@ -1035,7 +1103,7 @@ def _validate_test_06_cleanup(
             )
         task_keys = session_keys - _BUILTIN_SESSION_KEYS
         if task_keys and uses_boto3:
-            referenced = set(_JSON_INPUT_KEY_RE.findall(source))
+            referenced = _extract_json_input_keys(source)
             if not (referenced & task_keys):
                 errors.append(
                     "test_06_cleanup.py for 'create' tasks must reference task-specific session.json key(s) via json_input[...] to clean up student-created resources"
@@ -1227,8 +1295,19 @@ def _validate_botocore_exceptions_and_paginators(py_path: Path) -> list[str]:
     return errors
 
 
+_PAGINATION_CURSOR_KEYS: frozenset[str] = frozenset(
+    {
+        "nextToken",
+        "NextToken",
+        "position",
+        "Marker",
+        "NextMarker",
+    }
+)
+
+
 def _validate_pagination_usage(py_path: Path) -> list[str]:
-    """Ensure account-wide AWS list/describe API calls in tests use pagination."""
+    """Ensure account-wide AWS list/describe API calls in tests use real pagination."""
     source = py_path.read_text(encoding="utf-8")
     try:
         tree = ast.parse(source, filename=str(py_path))
@@ -1236,15 +1315,39 @@ def _validate_pagination_usage(py_path: Path) -> list[str]:
         return []
 
     called_list_apis: list[str] = []
+    uses_paginator = False
+    uses_cursor_kwarg_or_key = False
+    has_loop = False
+
     for node in ast.walk(tree):
-        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-            if node.func.attr in _PAGINATED_LIST_API_METHODS:
-                called_list_apis.append(node.func.attr)
+        if isinstance(node, (ast.While, ast.For, ast.AsyncFor)):
+            has_loop = True
+        elif isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Attribute):
+                if node.func.attr == "get_paginator":
+                    uses_paginator = True
+                elif node.func.attr in _PAGINATED_LIST_API_METHODS:
+                    called_list_apis.append(node.func.attr)
+                    for kw in node.keywords:
+                        if kw.arg in _PAGINATION_CURSOR_KEYS or kw.arg is None:
+                            # **kwargs unpacking or explicit cursor kwarg inside a loop
+                            uses_cursor_kwarg_or_key = True
+                elif node.func.attr == "get" and node.args:
+                    arg0 = node.args[0]
+                    if isinstance(arg0, ast.Constant) and arg0.value in _PAGINATION_CURSOR_KEYS:
+                        uses_cursor_kwarg_or_key = True
+        elif isinstance(node, ast.Subscript):
+            slc = node.slice
+            if isinstance(slc, ast.Constant) and slc.value in _PAGINATION_CURSOR_KEYS:
+                uses_cursor_kwarg_or_key = True
+        elif isinstance(node, ast.Compare):
+            if isinstance(node.left, ast.Constant) and node.left.value in _PAGINATION_CURSOR_KEYS:
+                uses_cursor_kwarg_or_key = True
 
     if not called_list_apis:
         return []
 
-    if any(tok in source for tok in _PAGINATION_GUARD_TOKENS):
+    if uses_paginator or (has_loop and uses_cursor_kwarg_or_key):
         return []
 
     return [
@@ -1441,7 +1544,7 @@ def _validate_test_05_check(check_path: Path, session_keys: set[str]) -> list[st
         )
     task_keys = session_keys - _BUILTIN_SESSION_KEYS
     if task_keys:
-        referenced = set(_JSON_INPUT_KEY_RE.findall(source))
+        referenced = _extract_json_input_keys(source)
         if not (referenced & task_keys):
             errors.append(
                 "test_05_check.py must verify resources using task-specific session.json key(s) via json_input[...]"

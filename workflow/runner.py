@@ -295,13 +295,36 @@ def _move_to_unsuccessful(task_dir: Path) -> Path:
     return dest
 
 
-def _quarantine_environment_failure(task_dir: Path, reason: str) -> Path:
-    """Move task directory to environment_failed/<game>/<task_id> and write a report."""
-    env_failed_root = (
+def _environment_failed_game_root() -> Path:
+    return (
         Path(PATHS.unsuccessful_game_root).parent.parent
         / "environment_failed"
         / PATHS.game_name
     )
+
+
+def _collect_all_used_task_ids(idea_memory: TaskIdeasMemory) -> set[str]:
+    """Collect task IDs across active, unsuccessful, quarantined, and extra memory roots."""
+    roots: list[Path] = [
+        PATHS.game_root,
+        PATHS.unsuccessful_game_root,
+        _environment_failed_game_root(),
+    ]
+    for extra in PATHS.extra_memory_roots:
+        if not extra.exists():
+            continue
+        roots.append(extra)
+        # Also include nested <game>/<task_id> folders when extra points at a tests/ root
+        for child in extra.iterdir():
+            if child.is_dir() and not child.name.startswith((".", "__")):
+                if not (child / "session.json").exists():
+                    roots.append(child)
+    return collect_task_ids(*roots) | idea_memory.all_used_task_ids()
+
+
+def _quarantine_environment_failure(task_dir: Path, reason: str) -> Path:
+    """Move task directory to environment_failed/<game>/<task_id> and write a report."""
+    env_failed_root = _environment_failed_game_root()
     env_failed_root.mkdir(parents=True, exist_ok=True)
     dest = env_failed_root / task_dir.name
     if dest.exists():
@@ -456,6 +479,14 @@ _STAGE_GUIDANCE = {
 }
 
 
+def _tracker_budget_usd(usage_tracker: UsageTracker | None) -> float:
+    if usage_tracker is None:
+        return 0.0
+    if hasattr(usage_tracker, "budget_usd_subtotal"):
+        return float(usage_tracker.budget_usd_subtotal())
+    return float(usage_tracker.priced_usd_subtotal())
+
+
 def _check_budget_limit(
     *,
     prior_workflow_usd: float,
@@ -464,7 +495,7 @@ def _check_budget_limit(
     stage: str,
 ) -> float:
     """Return cumulative USD spent so far; raise BudgetExceededError if cap is reached."""
-    task_usd = usage_tracker.priced_usd_subtotal() if usage_tracker is not None else 0.0
+    task_usd = _tracker_budget_usd(usage_tracker)
     total_usd = round(prior_workflow_usd + task_usd, 6)
     if max_cost_usd is not None and max_cost_usd > 0 and total_usd >= max_cost_usd:
         raise BudgetExceededError(
@@ -566,6 +597,12 @@ def run_single_task_workflow(
         _emit_usage_event(live_tracer, rec)
     if live_tracer is not None:
         live_tracer.emit("phase_end", task_id=state.task_id, phase="generate", attempt=1, status="completed")
+    _check_budget_limit(
+        prior_workflow_usd=prior_workflow_usd,
+        usage_tracker=usage_tracker,
+        max_cost_usd=max_cost_usd,
+        stage="after task generation",
+    )
 
     attempt = 0
     attempt_ledger: list[dict[str, Any]] = []
@@ -933,6 +970,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
         STRANDS_CONFIG.generator_model_id,
         STRANDS_CONFIG.fixer_model_id,
         STRANDS_CONFIG.reviewer_model_id,
+        STRANDS_CONFIG.embedding_model_id,
     ]
     price_table = load_bedrock_price_table(
         model_ids,
@@ -1016,10 +1054,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     attempt=1,
                                 )
                                 _reset_agent_hooks(idea_agent, clear_history=True)
-                                used_ids = (
-                                    collect_task_ids(PATHS.game_root, PATHS.unsuccessful_game_root)
-                                    | idea_memory.all_used_task_ids()
-                                )
+                                used_ids = _collect_all_used_task_ids(idea_memory)
                                 with workflow_span("phase.idea", {"workflow.iteration": iteration}):
                                     concept = await async_call_with_transient_bedrock_retry(
                                         lambda: generate_task_idea(
@@ -1050,7 +1085,10 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 )
                             except BudgetExceededError as exc:
                                 logger.warning("Cost limit reached before task generation: %s", exc)
-                                cumulative_cost_usd += usage_tracker.priced_usd_subtotal()
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
+                                    6,
+                                )
                                 end_status = "budget_exceeded"
                                 end_reason = str(exc)
                                 break
@@ -1061,6 +1099,10 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 break
                             except AwsConnectivityError as exc:
                                 logger.error("AWS connectivity preflight failed: %s", exc)
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
+                                    6,
+                                )
                                 end_status = "connectivity_error"
                                 end_reason = str(exc)
                                 break
@@ -1071,7 +1113,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     exc,
                                 )
                                 cumulative_cost_usd = round(
-                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
                                     6,
                                 )
                                 live_tracer.emit(
@@ -1090,7 +1132,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                         exc,
                                     )
                                     cumulative_cost_usd = round(
-                                        cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                        cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
                                         6,
                                     )
                                     live_tracer.emit(
@@ -1109,7 +1151,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     exc,
                                 )
                                 cumulative_cost_usd = round(
-                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
                                     6,
                                 )
                                 live_tracer.emit(
@@ -1162,7 +1204,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     prior_workflow_usd=cumulative_cost_usd,
                                 )
                                 cumulative_cost_usd = round(
-                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
                                     6,
                                 )
                                 logger.info(
@@ -1275,6 +1317,10 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     )
                             except AwsConnectivityError as exc:
                                 logger.error("Environment failure in iteration %d: %s", iteration, exc)
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
+                                    6,
+                                )
                                 _cleanup_new_game_stacks(pre_stacks)
                                 _quarantine_environment_failure(task_dir, str(exc))
                                 idea_memory.remove_concept(concept.concept)
@@ -1285,10 +1331,24 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     phase="quarantined",
                                     reason=str(exc)[:200],
                                 )
+                            except KeyboardInterrupt as exc:
+                                logger.warning("Iteration %d force-interrupted (KeyboardInterrupt): %s", iteration, exc)
+                                cumulative_cost_usd = round(
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
+                                    6,
+                                )
+                                _cleanup_new_game_stacks(pre_stacks)
+                                _cleanup_interrupted_local_artifacts(
+                                    task_dir, task_dir_preexisting=task_dir_preexisting
+                                )
+                                idea_memory.remove_concept(concept.concept)
+                                end_status = "interrupted"
+                                end_reason = str(exc) or "KeyboardInterrupt"
+                                raise
                             except (WorkflowStopRequested, SessionExpiredError, BudgetExceededError) as exc:
                                 logger.warning("Iteration %d interrupted: %s", iteration, exc)
                                 cumulative_cost_usd = round(
-                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
                                     6,
                                 )
                                 _cleanup_new_game_stacks(pre_stacks)
@@ -1313,7 +1373,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                         exc,
                                     )
                                     cumulative_cost_usd = round(
-                                        cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                        cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
                                         6,
                                     )
                                     _cleanup_new_game_stacks(pre_stacks)
@@ -1340,7 +1400,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     exc,
                                 )
                                 cumulative_cost_usd = round(
-                                    cumulative_cost_usd + usage_tracker.priced_usd_subtotal(),
+                                    cumulative_cost_usd + _tracker_budget_usd(usage_tracker),
                                     6,
                                 )
                                 _cleanup_new_game_stacks(pre_stacks)
@@ -1355,6 +1415,10 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     phase="bedrock_retry_exhausted",
                                     reason=str(exc)[:200],
                                 )
+    except KeyboardInterrupt as exc:
+        end_status = "interrupted"
+        end_reason = str(exc) or "KeyboardInterrupt"
+        raise
     except Exception as exc:
         end_status = "error"
         end_reason = str(exc)
