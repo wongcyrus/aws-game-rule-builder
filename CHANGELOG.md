@@ -2,10 +2,13 @@
 
 All notable changes to the Strands Python AWS Game Rule Builder are documented here.
 
-## [2026-12-12] — Instructor Direction, Focus Services & Task-Type Overrides
+## [2026-12-12] — Mandatory Two-Tier `challenge.md`, Complexity `marks` & Instructor-Directed Topic Generation
 
-### Added
-- **Directed Topic Generation (`workflow/idea_generator.py`, `workflow/runner.py`, `workflow/models.py`)**:
+### Added & Hardened
+- **Mandatory Two-Tier `challenge.md` & Check-Only Complexity `marks` (`fa64805`, `2ed0304`)**:
+  - Added `"challenge.md"` to `ValidationConfig.required_files` and `template_files` (`agents/config.py`), added `_validate_challenge_md()` in `agents/aws_task_validator.py` (enforcing non-empty, tool-agnostic high-level Challenge Mode briefs distinct from step-by-step `instruction.md`), and updated `review_task_fairness()` (`agents/aws_task_reviewer_agent.py`) to always inspect `challenge.md` alongside `instruction.md`.
+  - Extended `agents/task_metadata.py` (`validate_task_metadata_file`) to persist and enforce strict even integer complexity `marks >= 2` (defaults: `beginner=20`, `intermediate=40`, `advanced=60` → `10/20/30` when Detailed Guide is unlocked), expanding offline unit tests to **141 passing tests**.
+- **Directed Topic Generation (`6ad673a`, `workflow/idea_generator.py`, `workflow/runner.py`, `workflow/models.py`)**:
   - Added `--direction`, `--direction-file`, `--services` (comma/semicolon-separated), and `--task-type` (`create` | `modify` | `debug`) CLI flags plus `.env` equivalents (`AWS_RULE_DIRECTION`, `AWS_RULE_DIRECTION_FILE`, `AWS_RULE_SERVICES`, `AWS_RULE_TASK_TYPE`).
   - When `--direction` or `--services` is provided, `generate_task_idea()` injects a mandatory `INSTRUCTOR DIRECTION` block, suppresses the automatic underrepresented-service nudge, and runs a fail-closed deterministic `check_direction_alignment()` gate (with AWS networking/service synonym support such as `nacl` ↔ `network acl`, `sg` ↔ `security group`, `route-table` ↔ `route table`, `vpc`, `subnet`) that rejects and retries off-topic candidates before spending downstream Coder budget.
   - Also injects the active instructor direction and focus services into the Generator Agent prompt (`run_single_task_workflow()`) and `workflow_start` live trace metadata (expanded offline unit tests to **139 passing tests**).
