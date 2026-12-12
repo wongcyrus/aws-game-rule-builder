@@ -94,3 +94,5 @@ class InitialWorkflowState:
     iteration_number: int = 1
     workflow_started_at: str = ""
     task_type: str = "create"
+    direction: str = ""
+    focus_services: tuple[str, ...] = ()

@@ -91,6 +91,9 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 | `AWS_TEST_CONFIG_PATH` | Path to Account B 4-hour session JSON (`awsTestConfig.json`) |
 | `AWS_RULE_TESTS_ROOT`, `AWS_RULE_GAME_NAME`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_UNSUCCESSFUL_ROOT` | External rule repo target directories |
 | `AWS_RULE_EXTRA_MEMORY_ROOTS` | Optional colon-separated sibling test roots scanned for curriculum coverage |
+| `AWS_RULE_DIRECTION` / `AWS_RULE_DIRECTION_FILE` | Optional free-form instructor guidance or syllabus file path (overridable via `--direction` / `--direction-file`) |
+| `AWS_RULE_SERVICES` | Optional comma-separated target AWS services/topics such as `vpc,subnet,nacl,route-table` (overridable via `--services`) |
+| `AWS_RULE_TASK_TYPE` | Optional task archetype override: `create`, `modify`, or `debug` (overridable via `--task-type`) |
 
 ## Setup & Testing
 
@@ -100,7 +103,7 @@ source .venv/bin/activate
 cp .env.example .env
 cp awsTestConfig.example.json awsTestConfig.json
 
-# Offline unit tests in builder repo (132 offline tests)
+# Offline unit tests in builder repo (139 offline tests)
 .venv/bin/pytest -v
 
 # Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)
@@ -120,6 +123,12 @@ docker run -d --rm --name strands-jaeger \
 OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
 OTEL_SERVICE_NAME=aws-game-rule-builder \
 .venv/bin/python workflow.py --iterations 20 --max-retries 3 --max-cost-usd 50 --stop-file .workflow-stop
+
+# Or steer Nova 2 Lite + Qwen3 Coder toward specific course topics (e.g., VPC, Subnets & NACLs)
+.venv/bin/python workflow.py --iterations 5 --max-cost-usd 5 \
+  --direction "AWS VPC networking labs: public/private subnets, route tables, and stateless Network ACL (NACL) rules" \
+  --services vpc,subnet,nacl,route-table \
+  --task-type debug
 
 # Monitor live progress snapshot & streaming trace events
 cat ../aws-game-rule-private/reports/live_progress.json

@@ -56,7 +56,7 @@ from agents.task_dedup import BedrockEmbedder, EmbeddingStore, format_concept_fo
 from agents.task_ideas_memory_rebuilder import collect_task_ids, load_or_rebuild_memory
 from agents.task_lessons import TaskLessonsMemory
 from workflow.cfn_lifecycle import delete_cfn_stack, list_active_game_stacks
-from workflow.idea_generator import generate_task_idea
+from workflow.idea_generator import generate_task_idea, parse_focus_services
 from workflow.models import (
     BudgetExceededError,
     CombinedValidationResult,
@@ -117,6 +117,9 @@ class WorkflowRuntimeConfig:
     stop_file: str | None = ".workflow-stop"
     pytest_timeout_seconds: int = 600
     max_cost_usd: float = DEFAULT_MAX_COST_USD
+    direction: str = ""
+    focus_services: tuple[str, ...] = ()
+    task_type: str | None = None
 
 
 class GracefulStopController:
@@ -501,6 +504,15 @@ def run_single_task_workflow(
         + (", and include `test_04_challenge.py` sending a real test event/message verified in DynamoDB/logs/queue by `test_05_check.py`.\n" if task_type == "debug" else ".\n")
     )
 
+    direction_lines = []
+    if (getattr(state, "direction", "") or "").strip():
+        direction_lines.append(f"Instructor direction: {state.direction.strip()}")
+    if getattr(state, "focus_services", ()):
+        direction_lines.append(
+            f"Focus services/topics: {', '.join(state.focus_services)}"
+        )
+    direction_section = ("\n".join(direction_lines) + "\n") if direction_lines else ""
+
     gen_prompt = (
         f"Create AWS stateful Python task '{state.task_id}' in directory '{task_dir}'.\n"
         f"Topic: {state.target_topic}\n"
@@ -508,6 +520,7 @@ def run_single_task_workflow(
         f"Difficulty: {state.difficulty}\n"
         f"Objective: {state.objective}\n"
         f"Concept description: {state.concept_description}\n"
+        + direction_section
         + archetype_guidance
         + "Requirements: task must be portable across any AWS account and region (never hardcode account IDs, "
         "regions, AZs, literal resource IDs, or IAM role ARNs), 100% independent under random execution order "
@@ -904,7 +917,14 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
         workflow_started_at=started_at,
         max_iterations=cfg.iterations,
     )
-    live_tracer.emit("workflow_start", phase="startup", reason="Workflow initialized")
+    startup_notes = ["Workflow initialized"]
+    if cfg.direction.strip():
+        startup_notes.append(f"direction={cfg.direction.strip()[:120]}")
+    if cfg.focus_services:
+        startup_notes.append(f"services={','.join(cfg.focus_services)}")
+    if cfg.task_type:
+        startup_notes.append(f"task_type={cfg.task_type}")
+    live_tracer.emit("workflow_start", phase="startup", reason=" | ".join(startup_notes))
     model_ids = [
         STRANDS_CONFIG.idea_model_id,
         STRANDS_CONFIG.generator_model_id,
@@ -1007,6 +1027,9 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                             extra_task_roots=PATHS.extra_memory_roots,
                                             usage_tracker=usage_tracker,
                                             model_id=_agent_model_id(idea_agent, "idea"),
+                                            direction=cfg.direction,
+                                            focus_services=cfg.focus_services,
+                                            forced_task_type=cfg.task_type,
                                         ),
                                         on_retry=lambda *_: _reset_agent_hooks(
                                             idea_agent, clear_history=True
@@ -1116,6 +1139,8 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 iteration_number=iteration,
                                 workflow_started_at=started_at,
                                 task_type=getattr(variation, "task_type", "create"),
+                                direction=cfg.direction,
+                                focus_services=cfg.focus_services,
                             )
 
                             try:
@@ -1336,6 +1361,20 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
         flush_strands_telemetry()
 
 
+def _load_direction_text(direction_arg: str, direction_file: str | None) -> str:
+    parts: list[str] = []
+    if direction_file:
+        path = Path(direction_file).expanduser()
+        if not path.is_file():
+            raise FileNotFoundError(f"Direction file not found: {path}")
+        file_text = path.read_text(encoding="utf-8").strip()
+        if file_text:
+            parts.append(file_text)
+    if direction_arg and direction_arg.strip():
+        parts.append(direction_arg.strip())
+    return "\n\n".join(parts)
+
+
 def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:
     parser = argparse.ArgumentParser(description="AWS CloudFormation Stateful Python Game Rule Builder")
     parser.add_argument("--iterations", type=int, default=20)
@@ -1343,11 +1382,42 @@ def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:
     parser.add_argument("--stop-file", type=str, default=".workflow-stop")
     parser.add_argument("--pytest-timeout", type=int, default=600)
     parser.add_argument("--max-cost-usd", type=float, default=_default_max_cost_usd())
+    parser.add_argument(
+        "--direction",
+        type=str,
+        default=os.getenv("AWS_RULE_DIRECTION", ""),
+        help="Optional free-form instructor guidance/topic direction (e.g., 'VPC, public/private subnets, route tables, and NACLs').",
+    )
+    parser.add_argument(
+        "--direction-file",
+        type=str,
+        default=os.getenv("AWS_RULE_DIRECTION_FILE", "") or None,
+        help="Optional path to a Markdown/text syllabus or direction file.",
+    )
+    parser.add_argument(
+        "--services",
+        type=str,
+        default=os.getenv("AWS_RULE_SERVICES", ""),
+        help="Optional comma-separated target AWS services/topics (e.g., 'vpc,subnet,nacl,route-table').",
+    )
+    env_task_type = os.getenv("AWS_RULE_TASK_TYPE", "").strip().lower() or None
+    parser.add_argument(
+        "--task-type",
+        type=str,
+        choices=("create", "modify", "debug"),
+        default=env_task_type,
+        help="Optional task archetype override ('create', 'modify', or 'debug').",
+    )
     args = parser.parse_args(argv)
+    direction = _load_direction_text(args.direction, args.direction_file)
+    focus_services = parse_focus_services(args.services)
     return WorkflowRuntimeConfig(
         iterations=args.iterations,
         max_retries=args.max_retries,
         stop_file=args.stop_file,
         pytest_timeout_seconds=args.pytest_timeout,
         max_cost_usd=args.max_cost_usd,
+        direction=direction,
+        focus_services=focus_services,
+        task_type=args.task_type,
     )

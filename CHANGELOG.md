@@ -2,6 +2,14 @@
 
 All notable changes to the Strands Python AWS Game Rule Builder are documented here.
 
+## [2026-12-12] — Instructor Direction, Focus Services & Task-Type Overrides
+
+### Added
+- **Directed Topic Generation (`workflow/idea_generator.py`, `workflow/runner.py`, `workflow/models.py`)**:
+  - Added `--direction`, `--direction-file`, `--services` (comma/semicolon-separated), and `--task-type` (`create` | `modify` | `debug`) CLI flags plus `.env` equivalents (`AWS_RULE_DIRECTION`, `AWS_RULE_DIRECTION_FILE`, `AWS_RULE_SERVICES`, `AWS_RULE_TASK_TYPE`).
+  - When `--direction` or `--services` is provided, `generate_task_idea()` injects a mandatory `INSTRUCTOR DIRECTION` block, suppresses the automatic underrepresented-service nudge, and runs a fail-closed deterministic `check_direction_alignment()` gate (with AWS networking/service synonym support such as `nacl` ↔ `network acl`, `sg` ↔ `security group`, `route-table` ↔ `route table`, `vpc`, `subnet`) that rejects and retries off-topic candidates before spending downstream Coder budget.
+  - Also injects the active instructor direction and focus services into the Generator Agent prompt (`run_single_task_workflow()`) and `workflow_start` live trace metadata (expanded offline unit tests to **139 passing tests**).
+
 ## [2026-12-11] — Mandatory Measured Metadata Gate 1, Per-Phase Wait Estimates, JUnit-Authoritative Parsing & CFN-First Cleanup
 
 ### Added & Hardened

@@ -1,7 +1,9 @@
 """Task idea generation logic using AWS Strands with semantic deduplication & coverage balancing."""
+from collections.abc import Iterable
 import json
 import logging
 from pathlib import Path
+import re
 from typing import Any
 
 from agents.aws_task_idea_agent import (
@@ -19,6 +21,154 @@ from agents.task_dedup import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_VALID_ARCHETYPES: tuple[str, ...] = ("create", "modify", "debug")
+
+_TOPIC_SYNONYMS: dict[str, tuple[str, ...]] = {
+    "nacl": ("nacl", "network acl", "network-acl", "networkacl", "network_acl"),
+    "network acl": ("nacl", "network acl", "network-acl", "networkacl", "network_acl"),
+    "sg": ("security group", "security-group", "securitygroup", "security_group"),
+    "security group": ("security group", "security-group", "securitygroup", "security_group"),
+    "igw": ("internet gateway", "internet-gateway", "internetgateway", "igw"),
+    "nat": ("nat gateway", "nat-gateway", "natgateway"),
+    "route table": ("route table", "route-table", "routetable", "route_table", "routing"),
+    "route-table": ("route table", "route-table", "routetable", "route_table", "routing"),
+    "vpc": ("vpc", "subnet", "cidr", "route table", "nacl", "network acl", "internet gateway", "security group"),
+    "subnet": ("subnet", "subnets", "public subnet", "private subnet"),
+    "dlq": ("dlq", "dead-letter", "dead letter"),
+    "ddb": ("dynamodb", "dynamo"),
+    "sfn": ("step functions", "step-functions", "stepfunctions", "state machine"),
+    "cw": ("cloudwatch", "cloud watch"),
+    "apigw": ("api gateway", "api-gateway", "apigateway"),
+    "eb": ("eventbridge", "event bridge"),
+    "alb": ("application load balancer", "load balancer", "elbv2", "alb"),
+    "nlb": ("network load balancer", "load balancer", "elbv2", "nlb"),
+    "ec2": ("ec2", "instance", "ami", "ebs"),
+}
+
+_DIRECTION_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "about", "academy", "advanced", "also", "and", "any", "are", "aws",
+        "basic", "beginner", "build", "can", "challenge", "cloud", "concept",
+        "concepts", "configure", "create", "debug", "direction", "directions",
+        "each", "easy", "engaging", "exercise", "exercises", "fast", "feature",
+        "features", "fix", "focus", "for", "from", "fun", "game", "generate",
+        "give", "guided", "hands", "hard", "have", "how", "idea", "ideas",
+        "initial", "interactive", "intermediate", "into", "lab", "labs",
+        "learn", "learner", "like", "make", "mission", "missions", "modify",
+        "more", "must", "need", "new", "only", "please", "practice", "real",
+        "realistic", "related", "resource", "resources", "rule", "rules",
+        "scenario", "scenarios", "service", "services", "short", "should",
+        "simple", "some", "student",
+        "students", "such", "task", "tasks", "that", "the", "their", "them",
+        "this", "topic", "topics", "troubleshoot", "troubleshooting", "use",
+        "using", "want", "with", "work", "you", "your",
+    }
+)
+
+
+def parse_focus_services(raw: str | Iterable[str] | None) -> tuple[str, ...]:
+    """Parse comma/semicolon-separated focus services/topics into a normalized unique tuple."""
+    if raw is None:
+        return ()
+    parts: list[str] = []
+    if isinstance(raw, str):
+        raw_items = re.split(r"[,;\n]+", raw)
+    else:
+        raw_items = []
+        for entry in raw:
+            raw_items.extend(re.split(r"[,;\n]+", str(entry)))
+    seen: set[str] = set()
+    for item in raw_items:
+        cleaned = re.sub(r"\s+", " ", item.strip().lower())
+        if cleaned and cleaned not in seen:
+            seen.add(cleaned)
+            parts.append(cleaned)
+    return tuple(parts)
+
+
+def _expand_topic_terms(term: str) -> tuple[str, ...]:
+    norm = re.sub(r"\s+", " ", term.strip().lower())
+    if not norm:
+        return ()
+    variants = {norm, norm.replace("-", " "), norm.replace("_", " "), norm.replace(" ", "")}
+    for key in (norm, norm.replace("-", " "), norm.replace("_", " ")):
+        if key in _TOPIC_SYNONYMS:
+            variants.update(_TOPIC_SYNONYMS[key])
+    return tuple(sorted(v for v in variants if v))
+
+
+def _candidate_search_blob(candidate: AwsTaskConcept) -> str:
+    chunks: list[str] = [
+        str(candidate.concept or ""),
+        str(candidate.description or ""),
+        " ".join(str(t) for t in (candidate.tags or [])),
+    ]
+    for var in (candidate.variations or [])[:1]:
+        chunks.append(str(getattr(var, "task_id", "") or ""))
+        chunks.append(str(getattr(var, "title", "") or ""))
+        chunks.append(str(getattr(var, "objective", "") or ""))
+        chunks.append(" ".join(str(s) for s in (getattr(var, "key_skills", None) or [])))
+    return " ".join(chunks).lower()
+
+
+def _term_matches_blob(term: str, blob: str) -> bool:
+    for variant in _expand_topic_terms(term):
+        if len(variant) <= 3:
+            if re.search(rf"(?<![a-z0-9]){re.escape(variant)}(?![a-z0-9])", blob):
+                return True
+        else:
+            if variant in blob:
+                return True
+    return False
+
+
+def _extract_direction_keywords(direction: str) -> tuple[str, ...]:
+    tokens = re.findall(r"[a-z0-9][a-z0-9_-]{1,}", direction.lower())
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if len(tok) < 3 and tok not in {"s3", "sg", "eb"}:
+            continue
+        if tok in _DIRECTION_STOPWORDS or tok.isdigit():
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            keywords.append(tok)
+    return tuple(keywords)
+
+
+def check_direction_alignment(
+    candidate: AwsTaskConcept,
+    *,
+    focus_services: tuple[str, ...] = (),
+    direction: str = "",
+) -> tuple[bool, str]:
+    """Verify candidate concept matches instructor focus services or direction keywords."""
+    if not focus_services and not direction.strip():
+        return True, ""
+    blob = _candidate_search_blob(candidate)
+    if focus_services:
+        for svc in focus_services:
+            if _term_matches_blob(svc, blob):
+                return True, ""
+        return (
+            False,
+            f"candidate '{candidate.concept}' does not cover any requested focus service/topic "
+            f"({', '.join(focus_services)})",
+        )
+    keywords = _extract_direction_keywords(direction)
+    if not keywords:
+        return True, ""
+    for kw in keywords:
+        if _term_matches_blob(kw, blob):
+            return True, ""
+    return (
+        False,
+        f"candidate '{candidate.concept}' does not align with instructor direction keywords "
+        f"({', '.join(keywords[:8])})",
+    )
 
 
 def _compute_archetype_coverage(
@@ -134,8 +284,18 @@ async def generate_task_idea(
     extra_task_roots: tuple[Path, ...] = (),
     usage_tracker: Any | None = None,
     model_id: str = "",
+    direction: str = "",
+    focus_services: tuple[str, ...] | list[str] = (),
+    forced_task_type: str | None = None,
 ) -> AwsTaskConcept:
-    """Generate a unique AWS CloudFormation task concept verified against memory, coverage, and embeddings."""
+    """Generate a unique AWS CloudFormation task concept verified against memory, direction, coverage, and embeddings."""
+    clean_direction = (direction or "").strip()
+    clean_services = parse_focus_services(focus_services)
+    clean_forced_type = (forced_task_type or "").strip().lower() or None
+    if clean_forced_type is not None and clean_forced_type not in _VALID_ARCHETYPES:
+        raise ValueError(
+            f"Invalid forced_task_type={forced_task_type!r}; expected one of {_VALID_ARCHETYPES}."
+        )
     avoid_entries: dict[str, dict[str, Any]] = dict(idea_memory.generated_ideas)
     for key, entry in idea_memory.failed_ideas.items():
         if not isinstance(entry, dict):
@@ -149,8 +309,12 @@ async def generate_task_idea(
     archetype_counts = _compute_archetype_coverage(idea_memory.generated_ideas, extra_task_roots)
     min_arch_count = min(archetype_counts.values())
     max_arch_count = max(archetype_counts.values())
-    eligible_types = sorted(k for k, v in archetype_counts.items() if v <= min_arch_count)
-    target_archetype = eligible_types[0]
+    if clean_forced_type is not None:
+        eligible_types = [clean_forced_type]
+        target_archetype = clean_forced_type
+    else:
+        eligible_types = sorted(k for k, v in archetype_counts.items() if v <= min_arch_count)
+        target_archetype = eligible_types[0]
     combined_used_ids = set(used_task_ids or set()) | idea_memory.all_used_task_ids()
 
     base_prompt = (
@@ -160,13 +324,26 @@ async def generate_task_idea(
         "name like 'SQS', 'Kinesis', 'API Gateway', or 'Step Functions'. "
         "Reusing an already-covered AWS service with a genuinely different feature, integration, or failure mode is encouraged."
     )
+    if clean_direction or clean_services:
+        base_prompt += "\n\n=== INSTRUCTOR DIRECTION (MANDATORY — HIGHEST PRIORITY) ==="
+        if clean_direction:
+            base_prompt += f"\nDirection: {clean_direction}"
+        if clean_services:
+            base_prompt += (
+                "\nRequired focus services/topics (your concept MUST directly center on at least one of these): "
+                + ", ".join(clean_services)
+            )
+        base_prompt += (
+            "\nStay strictly within this instructor direction and pick a specific, distinct scenario "
+            "that does NOT duplicate any previously covered concept."
+        )
     base_prompt += (
         f"\n\nYou MUST set variations[0].task_type to '{target_archetype}' "
-        f"(eligible underrepresented archetypes: {', '.join(eligible_types)}; "
+        f"(eligible {'forced' if clean_forced_type else 'underrepresented'} archetypes: {', '.join(eligible_types)}; "
         f"current archetype distribution: create={archetype_counts['create']}, "
         f"modify={archetype_counts['modify']}, debug={archetype_counts['debug']})."
     )
-    if underrepresented:
+    if underrepresented and not clean_direction and not clean_services:
         base_prompt += (
             "\n\nPrioritize ONE of these underrepresented AWS Academy services (least covered so far): "
             + ", ".join(underrepresented)
@@ -208,15 +385,24 @@ async def generate_task_idea(
             raise ValueError("Idea agent failed to produce a valid AwsTaskConcept with variations.")
 
         primary_type = str(getattr(candidate.variations[0], "task_type", "create") or "create").strip().lower()
-        if (
-            attempt < max_attempts
-            and (max_arch_count - min_arch_count) >= 2
-            and primary_type not in eligible_types
-        ):
+        archetype_mismatch = (
+            (clean_forced_type is not None and primary_type != clean_forced_type)
+            or (
+                clean_forced_type is None
+                and attempt < max_attempts
+                and (max_arch_count - min_arch_count) >= 2
+                and primary_type not in eligible_types
+            )
+        )
+        if archetype_mismatch:
             last_reason = (
-                f"primary variation task_type='{primary_type}' is overrepresented "
-                f"(create={archetype_counts['create']}, modify={archetype_counts['modify']}, "
-                f"debug={archetype_counts['debug']})"
+                f"primary variation task_type='{primary_type}' does not match forced task_type='{clean_forced_type}'"
+                if clean_forced_type is not None
+                else (
+                    f"primary variation task_type='{primary_type}' is overrepresented "
+                    f"(create={archetype_counts['create']}, modify={archetype_counts['modify']}, "
+                    f"debug={archetype_counts['debug']})"
+                )
             )
             logger.warning(
                 "Idea attempt %d/%d rejected (%s): %s",
@@ -228,6 +414,26 @@ async def generate_task_idea(
             rejection_feedback += (
                 f"\n- REJECTED candidate '{candidate.concept}': {last_reason}. "
                 f"You MUST set variations[0].task_type to one of: {', '.join(eligible_types)}."
+            )
+            continue
+
+        on_topic, topic_reason = check_direction_alignment(
+            candidate,
+            focus_services=clean_services,
+            direction=clean_direction,
+        )
+        if not on_topic:
+            last_reason = topic_reason
+            logger.warning(
+                "Idea attempt %d/%d rejected off-topic (%s): %s",
+                attempt,
+                max_attempts,
+                candidate.concept,
+                topic_reason,
+            )
+            rejection_feedback += (
+                f"\n- REJECTED off-topic candidate '{candidate.concept}': {topic_reason}. "
+                "Follow the INSTRUCTOR DIRECTION strictly and include the requested AWS topic/service in the concept, tags, and objective."
             )
             continue
 
