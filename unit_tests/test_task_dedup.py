@@ -220,3 +220,56 @@ async def test_generate_task_idea_rejects_duplicate_and_retries(tmp_path: Path):
     assert len(prompts) == 2
     assert "REJECTED candidate 'CloudWatch Alarms'" in prompts[1]
     assert result.variations[0].task_id == "102_ddb"
+
+
+@pytest.mark.asyncio
+async def test_generate_task_idea_tracks_fallback_metrics_embeddings_and_retags_task_id(tmp_path: Path):
+    from strands.telemetry.metrics import EventLoopMetrics
+    from workflow.telemetry import UsageTracker, merge_fallback_rates
+
+    novel_candidate = _make_concept("DynamoDB Stream TTL Debug", ["dynamodb"], "101_ddb_stream")
+
+    class FallbackIdeaAgent:
+        def __init__(self) -> None:
+            self.event_loop_metrics = EventLoopMetrics(
+                cycle_count=1,
+                accumulated_usage={"inputTokens": 500, "outputTokens": 200, "totalTokens": 700},
+            )
+
+        def structured_output(self, _cls, _prompt):
+            return novel_candidate
+
+    class TrackingEmbedder:
+        def embed(self, text: str, *, usage_tracker=None, task_id: str = "embedding"):
+            if usage_tracker is not None:
+                usage_tracker.record_embedding_call(
+                    task_id=task_id,
+                    model_id="amazon.titan-embed-text-v2:0",
+                    input_tokens=42,
+                )
+            return [1.0, 0.0] if "DynamoDB" in text else [0.0, 1.0]
+
+    memory = TaskIdeasMemory(memory_file=tmp_path / "mem.json")
+    memory.generated_ideas["SQS Basic Queue"] = {
+        "concept": "SQS Basic Queue",
+        "tags": ["sqs"],
+        "variations": [{"task_id": "101_sqs_basic"}],
+    }
+    rates = merge_fallback_rates({}, ["us.amazon.nova-2-lite-v1:0", "amazon.titan-embed-text-v2:0"])
+    tracker = UsageTracker(price_per_million=rates)
+
+    result = await generate_task_idea(
+        FallbackIdeaAgent(),
+        memory,
+        embedder=TrackingEmbedder(),
+        used_task_ids={"101_sqs_basic"},
+        usage_tracker=tracker,
+        model_id="us.amazon.nova-2-lite-v1:0",
+    )
+    # 101 collided -> allocated 102_ddb_stream, and both idea + embedder records were recorded & retagged
+    assert result.variations[0].task_id == "102_ddb_stream"
+    roles = [r.role for r in tracker.records]
+    assert "idea" in roles and "embedder" in roles
+    assert all(r.task_id == "102_ddb_stream" for r in tracker.records)
+    assert tracker.summary()["by_role"]["idea"]["output_tokens"] == 200
+    assert tracker.summary()["by_role"]["embedder"]["input_tokens"] >= 42

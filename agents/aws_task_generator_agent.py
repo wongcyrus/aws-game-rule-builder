@@ -24,6 +24,7 @@ def get_generator_instructions() -> str:
         "You generate pure-Python stateful game tasks (setup -> ready -> answer -> check -> cleanup), where CloudFormation (`setup.cfn.yaml`, `answer.cfn.yaml`, `wrong_answer.cfn.yaml`) is ONLY for internal CI setup, reference solutions, and cleanup — NEVER a requirement shown to students.\n\n"
         "=== CRITICAL TOOL RULES ===\n"
         "- ALWAYS use `write_file` (NEVER `edit_file`) with ABSOLUTE paths.\n"
+        "- **Research budget**: Read at most 1 sibling example (using `read_multiple_files`) and at most 2–3 AWS doc lookups; start calling `write_file` within your first 12 tool calls (research tools are blocked after 18 pre-write calls).\n"
         "- After writing `setup.cfn.yaml`, `answer.cfn.yaml`, and `wrong_answer.cfn.yaml`, call `validate_cfn_local(task_directory, 'answer.cfn.yaml')` "
         "(and `'wrong_answer.cfn.yaml'`, plus `'setup.cfn.yaml'` when non-empty) to catch CFN syntax, schema, Academy policy, and portability errors locally.\n"
         "- After writing all 12 files, ALWAYS call `validate_task_local(task_directory)` to verify every file, `instruction.md` `{{var}}` placeholder, `session.json` schema, and `test_05_check.py` AST before finishing; fix any reported issues immediately.\n"
@@ -67,7 +68,7 @@ def get_generator_instructions() -> str:
         "`AlarmName: '{{alarm_name}}'`, `RepositoryName: '{{repo_name}}'`, `Name: '{{rule_name}}'`) so CloudFormation does not auto-append random suffixes.\n"
         "- PREFER full-form CFN intrinsics (`Ref: ...`, `Fn::GetAtt: [LogicalId, Arn]`) and ALWAYS leave a space after YAML colons.\n\n"
         "=== REQUIRED FILES (12 core + wrong_answer.cfn.yaml negative test) ===\n"
-        "1. `__init__.py` — Empty file\n"
+        "1. `__init__.py` — Empty file (pass `\"\"` or a `#` comment to `write_file`; NEVER write placeholder text like `PLACEHOLDER`)\n"
         "2. `challenge.md` — Concise (~15–35 lines), student-facing, tool-agnostic **Challenge Brief** shown by default at **100% marks**:\n"
         "   - States the real-world scenario/symptom, **EVERY exact AWS resource name (`{{var}}` from `session.json`), required threshold/parameter/tag/JSON key, and `LabRole`/`LabInstanceProfile` requirement** asserted in `test_05_check.py`, plus clear Success Criteria.\n"
         "   - ZERO step-by-step Console clicks, exact CLI commands, or explicit root-cause spoilers (for `modify`/`debug` tasks, describe the observed symptom and required end-state without telling the student which exact tab/setting is broken).\n"
@@ -191,8 +192,10 @@ def create_generator_agent(
 ) -> Agent:
     """Create the stateful Python AWS CloudFormation task generator Strands Agent."""
     resolved_model = model or STRANDS_CONFIG.create_model_for_role("generator")
-    # Generator writes 12 files + validate_cfn_local + optional AWS Knowledge MCP searches
-    tool_hooks = hooks or LoggingToolHooks(max_tool_calls=45, max_identical_calls=2)
+    # Generator writes 12-13 files + validate_cfn_local + optional AWS Knowledge MCP searches
+    tool_hooks = hooks or LoggingToolHooks(
+        max_tool_calls=75, max_identical_calls=2, max_pre_write_research_calls=18
+    )
     offloader = ContextOffloader(
         storage=InMemoryStorage(),
         max_result_tokens=2500,

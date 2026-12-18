@@ -305,8 +305,13 @@ def test_budget_stopping_rule_defaults_to_50_usd_and_halts_before_next_llm_call(
     assert cfg.max_cost_usd == 50.0
     assert runner.parse_args(["--max-cost-usd", "25"]).max_cost_usd == 25.0
 
-    rates = merge_fallback_rates({}, ["qwen.qwen3-coder-next", "us.moonshotai.kimi-k3"])
+    rates = merge_fallback_rates(
+        {}, ["qwen.qwen3-coder-next", "us.moonshotai.kimi-k3", "global.amazon.ergo-1.0"]
+    )
     assert rates["us.moonshotai.kimi-k3"].output_per_1m == 16.50
+    assert rates["global.amazon.ergo-1.0"].output_per_1m == 3.00
+    assert rates["global.amazon.ergo-1.0"].cache_read_per_1m == 0.03
+    assert rates["global.amazon.ergo-1.0"].cache_write_per_1m == 1.25
     tracker = UsageTracker(price_per_million=rates)
 
     paths = _patch_paths(monkeypatch, tmp_path)
@@ -578,3 +583,91 @@ async def test_generate_task_idea_guides_multiword_scenario_names_when_service_c
     assert "NEVER use a bare AWS service name" in prompts[0]
     assert "NEVER a bare service name" in prompts[1]
     assert res.concept == "Kinesis Retention Period Debug"
+
+
+def test_partial_usage_recorded_on_retry_and_crash_with_cache_events(tmp_path: Path, monkeypatch):
+    from botocore.exceptions import EventStreamError
+    from workflow.telemetry import LiveProgressTracer
+
+    paths = _patch_paths(monkeypatch, tmp_path)
+    monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
+    monkeypatch.setattr("workflow.retry.time.sleep", lambda _s: None)
+
+    class MaxTokensReachedException(Exception):
+        pass
+
+    stream_err = EventStreamError(
+        {"Error": {"Code": "internalServerException", "Message": "transient"}},
+        "ConverseStream",
+    )
+
+    calls = {"n": 0}
+
+    class CrashingGen:
+        def __init__(self) -> None:
+            self.tool_hooks = MagicMock()
+            self.messages: list[dict] = []
+            self.event_loop_metrics = EventLoopMetrics()
+            self.model = SimpleNamespace(get_config=lambda: {"model_id": "global.amazon.ergo-1.0"})
+
+        def __call__(self, _prompt: str):
+            calls["n"] += 1
+            self.event_loop_metrics = EventLoopMetrics(
+                cycle_count=2,
+                accumulated_usage={
+                    "inputTokens": 100,
+                    "outputTokens": 500,
+                    "cacheReadInputTokens": 4000,
+                    "cacheWriteInputTokens": 1000,
+                    "totalTokens": 5600,
+                },
+            )
+            if calls["n"] == 1:
+                raise stream_err
+            raise MaxTokensReachedException("hit cap")
+
+    gen = CrashingGen()
+    rates = merge_fallback_rates({}, ["global.amazon.ergo-1.0"])
+    tracker = UsageTracker(price_per_million=rates)
+    live = LiveProgressTracer(paths.reports_root, workflow_started_at="2026-12-18T00:00:00Z")
+
+    state = InitialWorkflowState(
+        target_topic="SQS",
+        concept_description="Queues",
+        difficulty="BEGINNER",
+        objective="Create queue",
+        task_id="904_partial_crash",
+        task_directory=str(paths.game_root / "904_partial_crash"),
+        max_retries=1,
+        iteration_number=1,
+        workflow_started_at="2026-12-18T00:00:00Z",
+    )
+
+    with pytest.raises(MaxTokensReachedException):
+        runner.run_single_task_workflow(
+            state,
+            generator_agent=gen,
+            fixer_agent=MagicMock(),
+            preflight_info=_preflight(),
+            usage_tracker=tracker,
+            live_tracer=live,
+        )
+
+    # Both the transient retry attempt AND the final MaxTokens crash must be recorded & written!
+    assert [r.phase for r in tracker.records] == ["generate_retry", "generate_failed"]
+    assert tracker.summary()["cache_read_tokens"] == 8000
+    assert tracker.summary()["cache_write_tokens"] == 2000
+    assert tracker.priced_usd_subtotal() > 0
+
+    trace_file = paths.reports_root / "reports" / "artifacts" / "904_partial_crash" / "usage_trace.json"
+    assert trace_file.exists()
+
+    import json as _json
+    events = [
+        _json.loads(line)
+        for line in live.events_path.read_text(encoding="utf-8").splitlines()
+    ]
+    usage_events = [e for e in events if e["event"] == "agent_usage"]
+    assert len(usage_events) == 2
+    assert usage_events[0]["cache_read_tokens"] == 4000
+    assert usage_events[0]["cache_write_tokens"] == 1000

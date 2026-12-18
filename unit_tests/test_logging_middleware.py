@@ -184,3 +184,48 @@ def test_logging_tool_hooks_allows_validate_task_local_revalidation_after_write(
                 result={"status": "success"},
             )  # type: ignore[arg-type]
         )
+
+
+def test_logging_tool_hooks_pre_write_research_cap_forces_write_and_unlocks_after_write():
+    hooks = LoggingToolHooks(
+        max_tool_calls=75, max_identical_calls=2, max_pre_write_research_calls=3
+    )
+
+    for i in range(3):
+        ev = SimpleNamespace(
+            tool_use={"name": "aws___search_documentation", "input": {"q": f"q{i}"}},
+            cancel_tool=False,
+        )
+        hooks.on_before_tool_call(ev)  # type: ignore[arg-type]
+        assert ev.cancel_tool is False
+
+    # Parallel burst of 4 more read/search calls with 0 writes -> cancelled with directive, NOT aborting model turn
+    for i in range(4):
+        blocked = SimpleNamespace(
+            tool_use={"name": "read_text_file", "input": {"path": f"/tmp/f{i}.py"}},
+            cancel_tool=False,
+        )
+        hooks.on_before_tool_call(blocked)  # type: ignore[arg-type]
+        assert "Research budget reached (3 read/search calls with 0 files written)" in str(
+            blocked.cancel_tool
+        )
+        assert "call write_file NOW" in str(blocked.cancel_tool)
+
+    model_ev = SimpleNamespace(cancel=False)
+    hooks.on_before_model_call(model_ev)  # type: ignore[arg-type]
+    assert model_ev.cancel is False
+
+    # Calling write_file succeeds and unlocks post-write reads
+    w_ev = SimpleNamespace(
+        tool_use={"name": "write_file", "input": {"path": "/tmp/a.yaml", "content": "ok"}},
+        cancel_tool=False,
+    )
+    hooks.on_before_tool_call(w_ev)  # type: ignore[arg-type]
+    assert w_ev.cancel_tool is False
+
+    post_read = SimpleNamespace(
+        tool_use={"name": "read_text_file", "input": {"path": "/tmp/a.yaml"}},
+        cancel_tool=False,
+    )
+    hooks.on_before_tool_call(post_read)  # type: ignore[arg-type]
+    assert post_read.cancel_tool is False

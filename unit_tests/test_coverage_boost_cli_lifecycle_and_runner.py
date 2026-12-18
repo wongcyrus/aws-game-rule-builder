@@ -91,6 +91,72 @@ def test_bedrock_cost_report_date_range_pagination_format_and_cli(monkeypatch, c
     assert bedrock_cost_report.main(["--start", "2026-12-08", "--end", "2026-12-10"]) == 0
     assert "$0.700000" in capsys.readouterr().out
 
+    # Multi-service discovery, UsageQuantity effective $/1M, and --include-credits
+    class _RichCE:
+        def get_dimension_values(self, **_kwargs):
+            return {
+                "DimensionValues": [
+                    {"Value": "Amazon Bedrock"},
+                    {"Value": "Amazon Bedrock AgentCore"},
+                    {"Value": "Amazon Bedrock Service"},
+                    {"Value": "Amazon S3"},
+                ]
+            }
+
+        def get_cost_and_usage(self, **kwargs):
+            if kwargs.get("GroupBy") == [{"Type": "DIMENSION", "Key": "RECORD_TYPE"}]:
+                return {
+                    "ResultsByTime": [
+                        {
+                            "TimePeriod": {"Start": "2026-12-01"},
+                            "Groups": [
+                                {"Keys": ["Usage"], "Metrics": {"UnblendedCost": {"Amount": "1.65"}}},
+                                {"Keys": ["Credit"], "Metrics": {"UnblendedCost": {"Amount": "-1.65"}}},
+                            ],
+                        }
+                    ]
+                }
+            return {
+                "ResultsByTime": [
+                    {
+                        "TimePeriod": {"Start": "2026-12-10"},
+                        "Groups": [
+                            {
+                                "Keys": ["Amazon Bedrock", "USE1-amazon.ergo-1.0-input-tokens-global-standard"],
+                                "Metrics": {
+                                    "UnblendedCost": {"Amount": "1.00"},
+                                    "UsageQuantity": {"Amount": "1000", "Unit": "1K tokens"},
+                                },
+                            },
+                            {
+                                "Keys": ["Amazon Bedrock AgentCore", "USE1-WebAnswerTool"],
+                                "Metrics": {
+                                    "UnblendedCost": {"Amount": "0.65"},
+                                    "UsageQuantity": {"Amount": "65", "Unit": "Requests"},
+                                },
+                            },
+                        ],
+                    }
+                ]
+            }
+
+    rich_summary = bedrock_cost_report.fetch_bedrock_costs(
+        _RichCE(), start_date="2026-12-08", end_date="2026-12-11", include_credits=True
+    )
+    assert rich_summary["services"] == [
+        "Amazon Bedrock",
+        "Amazon Bedrock AgentCore",
+        "Amazon Bedrock Service",
+    ]
+    assert rich_summary["total_usd"] == 1.65
+    assert rich_summary["usage_details"]["USE1-amazon.ergo-1.0-input-tokens-global-standard"]["effective_usd_per_1m"] == 1.0
+    assert rich_summary["credit_breakdown"]["net_usd"] == 0.0
+    rich_out = bedrock_cost_report.format_cost_report(rich_summary)
+    assert "Amazon Bedrock AgentCore" in rich_out
+    assert "eff $1.0000/1M" in rich_out
+    assert "Pre-Credit Usage: $1.650000" in rich_out
+    assert "Net Invoice USD:  $0.000000" in rich_out
+
 
 def test_cfn_lifecycle_deploy_delete_and_error_branches(monkeypatch):
     monkeypatch.setattr(cfn_lifecycle.time, "sleep", lambda _s: None)
@@ -291,7 +357,9 @@ async def test_run_workflow_orchestration_success_failure_and_session_expired(tm
     paths.game_root.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(runner, "PATHS", paths)
     monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: False)
-    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda *_a, **_k: {"m1": (1.0, 2.0)})
+    from workflow.telemetry import merge_fallback_rates
+
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda mids, **_k: merge_fallback_rates({}, mids))
     monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
 
     class _FakeMem:

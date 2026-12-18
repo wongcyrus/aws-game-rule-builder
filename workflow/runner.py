@@ -53,7 +53,14 @@ from agents.config import (
 from agents.mcp_tools import create_filesystem_mcp_client, optional_aws_knowledge_tools
 from agents.pytest_runner import run_task_pytest
 from agents.skill_loader import AgentSkillsBundle
-from agents.task_dedup import BedrockEmbedder, EmbeddingStore, format_concept_for_embedding
+from agents.task_dedup import (
+    CURRICULUM_SERVICES,
+    BedrockEmbedder,
+    EmbeddingStore,
+    compute_service_coverage,
+    format_concept_for_embedding,
+    pick_underrepresented_services,
+)
 from agents.task_ideas_memory_rebuilder import collect_task_ids, load_or_rebuild_memory
 from agents.task_lessons import TaskLessonsMemory
 from workflow.cfn_lifecycle import delete_cfn_stack, list_active_game_stacks
@@ -82,6 +89,7 @@ from workflow.retry import (
 from workflow.telemetry import (
     LiveProgressTracer,
     UsageTracker,
+    extract_detailed_usage,
     flush_strands_telemetry,
     load_bedrock_price_table,
     merge_fallback_rates,
@@ -99,8 +107,8 @@ def _default_max_cost_usd() -> float:
         return DEFAULT_MAX_COST_USD
     try:
         return float(raw)
-    except ValueError:
-        return DEFAULT_MAX_COST_USD
+    except ValueError as exc:
+        raise ValueError(f"Invalid MAX_COST_USD={raw!r}: expected a numeric USD value.") from exc
 
 INTERRUPTED_TASK_ARTIFACT_GLOBS = (
     "*.gen.yaml",
@@ -121,6 +129,7 @@ class WorkflowRuntimeConfig:
     direction: str = ""
     focus_services: tuple[str, ...] = ()
     task_type: str | None = None
+    allow_static_pricing: bool = False
 
 
 class GracefulStopController:
@@ -263,10 +272,47 @@ def _emit_usage_event(
         model_id=rec.model_id,
         input_tokens=rec.input_tokens,
         output_tokens=rec.output_tokens,
+        cache_read_tokens=getattr(rec, "cache_read_tokens", 0),
+        cache_write_tokens=getattr(rec, "cache_write_tokens", 0),
         total_tokens=rec.total_tokens,
         cycles=rec.cycles,
         estimated_usd=rec.estimated_usd,
     )
+
+
+def _record_partial_agent_usage(
+    *,
+    agent: Any,
+    usage_tracker: UsageTracker | None,
+    live_tracer: LiveProgressTracer | None,
+    task_id: str,
+    role: str,
+    phase: str,
+    attempt: int,
+) -> Any | None:
+    """Capture non-zero partial usage from agent.event_loop_metrics before reset or crash."""
+    if usage_tracker is None or agent is None:
+        return None
+    metrics = getattr(agent, "event_loop_metrics", None)
+    if metrics is None:
+        return None
+    details = extract_detailed_usage(metrics)
+    if not (
+        details["total_tokens"] > 0
+        or details["input_tokens"] > 0
+        or details["output_tokens"] > 0
+    ):
+        return None
+    rec = usage_tracker.record_agent_result(
+        task_id=task_id,
+        role=role,
+        phase=phase,
+        attempt=attempt,
+        model_id=_agent_model_id(agent, role),
+        result=metrics,
+    )
+    _emit_usage_event(live_tracer, rec)
+    return rec
 
 
 def _cleanup_new_game_stacks(pre_stacks: set[str]) -> None:
@@ -605,49 +651,75 @@ def run_single_task_workflow(
     )
     if lessons_section:
         gen_prompt += f"\n{lessons_section}\n"
-    if live_tracer is not None:
-        live_tracer.emit(
-            "phase_start",
-            task_id=state.task_id,
-            topic=state.target_topic,
-            phase="generate",
-            role="generator",
-            attempt=1,
-        )
-    _reset_agent_hooks(generator_agent, clear_history=True)
-    with workflow_span(
-        "phase.generate",
-        {"task.id": state.task_id, "task.topic": state.target_topic, "phase.attempt": 1},
-    ):
-        gen_res = call_with_transient_bedrock_retry(
-            lambda: generator_agent(gen_prompt),
-            on_retry=lambda *_: _reset_agent_hooks(generator_agent, clear_history=True),
-            label=f"generator[{state.task_id}]",
-        )
-    if usage_tracker is not None:
-        rec = usage_tracker.record_agent_result(
-            task_id=state.task_id,
-            role="generator",
-            phase="generate",
-            attempt=1,
-            model_id=_agent_model_id(generator_agent, "generator"),
-            result=gen_res,
-        )
-        _emit_usage_event(live_tracer, rec)
-    if live_tracer is not None:
-        live_tracer.emit("phase_end", task_id=state.task_id, phase="generate", attempt=1, status="completed")
-    _check_budget_limit(
-        prior_workflow_usd=prior_workflow_usd,
-        usage_tracker=usage_tracker,
-        max_cost_usd=max_cost_usd,
-        stage="after task generation",
-    )
-
-    attempt = 0
-    attempt_ledger: list[dict[str, Any]] = []
-    failure_signatures: list[tuple[str, str]] = []
-    last_passed_review: tuple[str, TaskFairnessReview] | None = None
     try:
+        if live_tracer is not None:
+            live_tracer.emit(
+                "phase_start",
+                task_id=state.task_id,
+                topic=state.target_topic,
+                phase="generate",
+                role="generator",
+                attempt=1,
+            )
+        _reset_agent_hooks(generator_agent, clear_history=True)
+        gen_recorded = False
+        try:
+            with workflow_span(
+                "phase.generate",
+                {"task.id": state.task_id, "task.topic": state.target_topic, "phase.attempt": 1},
+            ):
+                def _on_gen_retry(*_args: Any) -> None:
+                    _record_partial_agent_usage(
+                        agent=generator_agent,
+                        usage_tracker=usage_tracker,
+                        live_tracer=live_tracer,
+                        task_id=state.task_id,
+                        role="generator",
+                        phase="generate_retry",
+                        attempt=1,
+                    )
+                    _reset_agent_hooks(generator_agent, clear_history=True)
+
+                gen_res = call_with_transient_bedrock_retry(
+                    lambda: generator_agent(gen_prompt),
+                    on_retry=_on_gen_retry,
+                    label=f"generator[{state.task_id}]",
+                )
+            if usage_tracker is not None:
+                rec = usage_tracker.record_agent_result(
+                    task_id=state.task_id,
+                    role="generator",
+                    phase="generate",
+                    attempt=1,
+                    model_id=_agent_model_id(generator_agent, "generator"),
+                    result=gen_res,
+                )
+                _emit_usage_event(live_tracer, rec)
+                gen_recorded = True
+        finally:
+            if not gen_recorded:
+                _record_partial_agent_usage(
+                    agent=generator_agent,
+                    usage_tracker=usage_tracker,
+                    live_tracer=live_tracer,
+                    task_id=state.task_id,
+                    role="generator",
+                    phase="generate_failed",
+                    attempt=1,
+                )
+        if live_tracer is not None:
+            live_tracer.emit("phase_end", task_id=state.task_id, phase="generate", attempt=1, status="completed")
+        _check_budget_limit(
+            prior_workflow_usd=prior_workflow_usd,
+            usage_tracker=usage_tracker,
+            max_cost_usd=max_cost_usd,
+            stage="after task generation",
+        )
+
+        attempt = 0
+        attempt_ledger: list[dict[str, Any]] = []
+        failure_signatures: list[tuple[str, str]] = []
+        last_passed_review: tuple[str, TaskFairnessReview] | None = None
         while True:
             if stop_cb and stop_cb():
                 raise WorkflowStopRequested("Stop requested before validation")
@@ -693,22 +765,48 @@ def run_single_task_workflow(
                         stage="before fairness_review",
                     )
                     _reset_agent_hooks(reviewer_agent, clear_history=True)
-                    with workflow_span("phase.fairness_review", {"task.id": state.task_id, "phase.attempt": attempt_num}):
-                        review, review_raw = call_with_transient_bedrock_retry(
-                            lambda: review_task_fairness(reviewer_agent, task_dir),
-                            on_retry=lambda *_: _reset_agent_hooks(reviewer_agent, clear_history=True),
-                            label=f"reviewer[{state.task_id}#a{attempt_num}]",
-                        )
-                    if usage_tracker is not None:
-                        rec = usage_tracker.record_agent_result(
-                            task_id=state.task_id,
-                            role="reviewer",
-                            phase="fairness_review",
-                            attempt=attempt_num,
-                            model_id=_agent_model_id(reviewer_agent, "reviewer"),
-                            result=review_raw,
-                        )
-                        _emit_usage_event(live_tracer, rec)
+                    review_recorded = False
+                    try:
+                        with workflow_span("phase.fairness_review", {"task.id": state.task_id, "phase.attempt": attempt_num}):
+                            def _on_review_retry(*_args: Any) -> None:
+                                _record_partial_agent_usage(
+                                    agent=reviewer_agent,
+                                    usage_tracker=usage_tracker,
+                                    live_tracer=live_tracer,
+                                    task_id=state.task_id,
+                                    role="reviewer",
+                                    phase="fairness_review_retry",
+                                    attempt=attempt_num,
+                                )
+                                _reset_agent_hooks(reviewer_agent, clear_history=True)
+
+                            review, review_raw = call_with_transient_bedrock_retry(
+                                lambda: review_task_fairness(reviewer_agent, task_dir),
+                                on_retry=_on_review_retry,
+                                label=f"reviewer[{state.task_id}#a{attempt_num}]",
+                            )
+                        if usage_tracker is not None:
+                            rec = usage_tracker.record_agent_result(
+                                task_id=state.task_id,
+                                role="reviewer",
+                                phase="fairness_review",
+                                attempt=attempt_num,
+                                model_id=_agent_model_id(reviewer_agent, "reviewer"),
+                                result=review_raw,
+                            )
+                            _emit_usage_event(live_tracer, rec)
+                            review_recorded = True
+                    finally:
+                        if not review_recorded:
+                            _record_partial_agent_usage(
+                                agent=reviewer_agent,
+                                usage_tracker=usage_tracker,
+                                live_tracer=live_tracer,
+                                task_id=state.task_id,
+                                role="reviewer",
+                                phase="fairness_review_failed",
+                                attempt=attempt_num,
+                            )
                     if review.passed:
                         last_passed_review = (review_fp, review)
                     review_reason = (
@@ -959,25 +1057,51 @@ def run_single_task_workflow(
                     reason=f"stage={stage}",
                 )
             _reset_agent_hooks(fixer_agent, clear_history=True)
-            with workflow_span(
-                "phase.fix",
-                {"task.id": state.task_id, "phase.attempt": attempt, "failure.stage": stage},
-            ):
-                fix_res = call_with_transient_bedrock_retry(
-                    lambda: fixer_agent(fix_prompt),
-                    on_retry=lambda *_: _reset_agent_hooks(fixer_agent, clear_history=True),
-                    label=f"fixer[{state.task_id}#a{attempt}]",
-                )
-            if usage_tracker is not None:
-                rec = usage_tracker.record_agent_result(
-                    task_id=state.task_id,
-                    role="fixer",
-                    phase="fix",
-                    attempt=attempt,
-                    model_id=_agent_model_id(fixer_agent, "fixer"),
-                    result=fix_res,
-                )
-                _emit_usage_event(live_tracer, rec)
+            fix_recorded = False
+            try:
+                with workflow_span(
+                    "phase.fix",
+                    {"task.id": state.task_id, "phase.attempt": attempt, "failure.stage": stage},
+                ):
+                    def _on_fix_retry(*_args: Any) -> None:
+                        _record_partial_agent_usage(
+                            agent=fixer_agent,
+                            usage_tracker=usage_tracker,
+                            live_tracer=live_tracer,
+                            task_id=state.task_id,
+                            role="fixer",
+                            phase="fix_retry",
+                            attempt=attempt,
+                        )
+                        _reset_agent_hooks(fixer_agent, clear_history=True)
+
+                    fix_res = call_with_transient_bedrock_retry(
+                        lambda: fixer_agent(fix_prompt),
+                        on_retry=_on_fix_retry,
+                        label=f"fixer[{state.task_id}#a{attempt}]",
+                    )
+                if usage_tracker is not None:
+                    rec = usage_tracker.record_agent_result(
+                        task_id=state.task_id,
+                        role="fixer",
+                        phase="fix",
+                        attempt=attempt,
+                        model_id=_agent_model_id(fixer_agent, "fixer"),
+                        result=fix_res,
+                    )
+                    _emit_usage_event(live_tracer, rec)
+                    fix_recorded = True
+            finally:
+                if not fix_recorded:
+                    _record_partial_agent_usage(
+                        agent=fixer_agent,
+                        usage_tracker=usage_tracker,
+                        live_tracer=live_tracer,
+                        task_id=state.task_id,
+                        role="fixer",
+                        phase="fix_failed",
+                        attempt=attempt,
+                    )
             if live_tracer is not None:
                 live_tracer.emit("phase_end", task_id=state.task_id, phase="fix", attempt=attempt, status="completed")
     finally:
@@ -986,7 +1110,81 @@ def run_single_task_workflow(
         flush_strands_telemetry()
 
 
-async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
+def _resolve_workflow_price_table(
+    model_ids: list[str],
+    *,
+    region: str,
+    boto_session: Any,
+    allow_static_pricing: bool = False,
+) -> dict[str, Any]:
+    """Resolve live AWS Pricing API rates for all active models; fail fast unless opt-in static fallback."""
+    active_ids = [mid for mid in dict.fromkeys(model_ids) if mid]
+    if not active_ids:
+        return {}
+
+    if allow_static_pricing:
+        try:
+            live_table = load_bedrock_price_table(
+                active_ids,
+                region=region,
+                boto_session=boto_session,
+                strict=False,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Live AWS Pricing API lookup failed under --allow-static-pricing (%s); using static rates.",
+                exc,
+            )
+            live_table = {}
+        return merge_fallback_rates(live_table, active_ids)
+
+    table = load_bedrock_price_table(
+        active_ids,
+        region=region,
+        boto_session=boto_session,
+    )
+    missing = [mid for mid in active_ids if mid not in table]
+    if missing:
+        raise RuntimeError(
+            "Missing live AWS Pricing API rates for configured Bedrock model(s): "
+            + ", ".join(missing)
+            + ". Refusing to run with silent pricing fallbacks "
+            "(pass --allow-static-pricing only for explicit offline runs)."
+        )
+    return table
+
+
+def _extract_concept_curriculum_services(concept: Any) -> list[str]:
+    """Extract canonical curriculum services referenced by an AwsTaskConcept."""
+    found: list[str] = []
+    tokens: list[str] = []
+    for tag in getattr(concept, "tags", None) or []:
+        tokens.append(str(tag).lower().replace("-", "").replace("_", "").replace(" ", ""))
+    variations = getattr(concept, "variations", None) or []
+    if variations:
+        tid = str(getattr(variations[0], "task_id", "") or "").lower()
+        tokens.extend(re.findall(r"[a-z0-9]+", tid))
+    for svc in CURRICULUM_SERVICES:
+        if svc in tokens and svc not in found:
+            found.append(svc)
+    return found
+
+
+def _record_recent_services(recent: list[str], services: list[str], *, max_keep: int = 5) -> None:
+    """Track recently attempted/failed services in this run so Idea Agent rotates diversity."""
+    for svc in services:
+        if svc in recent:
+            recent.remove(svc)
+        recent.append(svc)
+    if len(recent) > max_keep:
+        del recent[:-max_keep]
+
+
+async def run_workflow(
+    config: WorkflowRuntimeConfig | None = None,
+    *,
+    price_table: dict[str, Any] | None = None,
+) -> None:
     """Run the full multi-iteration pure-Python AWS CloudFormation game rule builder."""
     cfg = config or WorkflowRuntimeConfig()
     started_at = datetime.now(timezone.utc).isoformat()
@@ -1008,21 +1206,32 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
         STRANDS_CONFIG.idea_model_id,
         STRANDS_CONFIG.generator_model_id,
         STRANDS_CONFIG.fixer_model_id,
-        STRANDS_CONFIG.reviewer_model_id,
+        *([STRANDS_CONFIG.reviewer_model_id] if ENABLE_FAIRNESS_REVIEW else []),
         STRANDS_CONFIG.embedding_model_id,
     ]
-    price_table = load_bedrock_price_table(
-        model_ids,
-        region=STRANDS_CONFIG.region_name,
-        boto_session=STRANDS_CONFIG.create_boto_session(),
-    )
+    active_model_ids = [mid for mid in dict.fromkeys(model_ids) if mid]
+    if price_table is not None:
+        resolved_price_table = dict(price_table)
+        missing_injected = [mid for mid in active_model_ids if mid not in resolved_price_table]
+        if missing_injected:
+            raise RuntimeError(
+                "Injected price_table is missing configured Bedrock model(s): "
+                + ", ".join(missing_injected)
+            )
+    else:
+        resolved_price_table = _resolve_workflow_price_table(
+            active_model_ids,
+            region=STRANDS_CONFIG.region_name,
+            boto_session=STRANDS_CONFIG.create_boto_session(),
+            allow_static_pricing=cfg.allow_static_pricing,
+        )
+    price_table = resolved_price_table
     if price_table:
         logger.info(
-            "Loaded live AWS Pricing API Bedrock rates for %d model(s): %s",
+            "Loaded Bedrock pricing rates for %d model(s): %s",
             len(price_table),
             ", ".join(sorted(price_table)),
         )
-    price_table = merge_fallback_rates(price_table, model_ids)
     idea_memory: TaskIdeasMemory = load_or_rebuild_memory()
     lessons_memory = TaskLessonsMemory(idea_memory.memory_file.parent / "task_lessons.json")
     embedder = BedrockEmbedder()
@@ -1031,6 +1240,7 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
     end_status = "completed"
     end_reason = "Reached max iterations"
     cumulative_cost_usd = 0.0
+    recent_run_services: list[str] = []
     try:
         with GracefulStopController(cfg.stop_file) as stop_ctrl:
             mcp_client = create_filesystem_mcp_client()
@@ -1101,28 +1311,66 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 )
                                 _reset_agent_hooks(idea_agent, clear_history=True)
                                 used_ids = _collect_all_used_task_ids(idea_memory)
-                                with workflow_span("phase.idea", {"workflow.iteration": iteration}):
-                                    concept = await async_call_with_transient_bedrock_retry(
-                                        lambda: generate_task_idea(
-                                            idea_agent,
-                                            idea_memory,
-                                            embedder=embedder,
-                                            used_task_ids=used_ids,
-                                            extra_task_roots=PATHS.extra_memory_roots,
-                                            usage_tracker=usage_tracker,
-                                            model_id=_agent_model_id(idea_agent, "idea"),
-                                            direction=cfg.direction,
-                                            focus_services=cfg.focus_services,
-                                            forced_task_type=cfg.task_type,
-                                        ),
-                                        on_retry=lambda *_: _reset_agent_hooks(
-                                            idea_agent, clear_history=True
-                                        ),
-                                        label=f"idea[iter={iteration}]",
+                                idea_emitted_idx = len(usage_tracker.records)
+                                idea_succeeded = False
+                                idea_fail_id = f"idea_failed_iter_{iteration:03d}"
+
+                                def _on_idea_retry(*_args: Any) -> None:
+                                    nonlocal idea_emitted_idx
+                                    rec_partial = _record_partial_agent_usage(
+                                        agent=idea_agent,
+                                        usage_tracker=usage_tracker,
+                                        live_tracer=live_tracer,
+                                        task_id=idea_fail_id,
+                                        role="idea",
+                                        phase="idea_retry",
+                                        attempt=1,
                                     )
-                                for rec in usage_tracker.records:
-                                    if rec.role == "idea":
+                                    if rec_partial is not None:
+                                        idea_emitted_idx = len(usage_tracker.records)
+                                    _reset_agent_hooks(idea_agent, clear_history=True)
+
+                                try:
+                                    with workflow_span("phase.idea", {"workflow.iteration": iteration}):
+                                        concept = await async_call_with_transient_bedrock_retry(
+                                            lambda: generate_task_idea(
+                                                idea_agent,
+                                                idea_memory,
+                                                embedder=embedder,
+                                                used_task_ids=used_ids,
+                                                extra_task_roots=PATHS.extra_memory_roots,
+                                                usage_tracker=usage_tracker,
+                                                model_id=_agent_model_id(idea_agent, "idea"),
+                                                direction=cfg.direction,
+                                                focus_services=cfg.focus_services,
+                                                forced_task_type=cfg.task_type,
+                                                deprioritize_services=tuple(recent_run_services),
+                                            ),
+                                            on_retry=_on_idea_retry,
+                                            label=f"idea[iter={iteration}]",
+                                        )
+                                    idea_succeeded = True
+                                finally:
+                                    if not idea_succeeded:
+                                        rec_before = len(usage_tracker.records)
+                                        if rec_before == idea_emitted_idx:
+                                            _record_partial_agent_usage(
+                                                agent=idea_agent,
+                                                usage_tracker=usage_tracker,
+                                                live_tracer=live_tracer,
+                                                task_id=idea_fail_id,
+                                                role="idea",
+                                                phase="idea_failed",
+                                                attempt=1,
+                                            )
+                                            idea_emitted_idx = len(usage_tracker.records)
+                                    for rec in usage_tracker.records[idea_emitted_idx:]:
                                         _emit_usage_event(live_tracer, rec)
+                                    idea_emitted_idx = len(usage_tracker.records)
+                                    if not idea_succeeded and usage_tracker.records:
+                                        usage_tracker.write_task_trace(
+                                            Path(PATHS.reports_root), idea_fail_id
+                                        )
                                 _check_budget_limit(
                                     prior_workflow_usd=cumulative_cost_usd,
                                     usage_tracker=usage_tracker,
@@ -1169,6 +1417,16 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                     status="failed",
                                     reason=str(exc)[:200],
                                 )
+                                # Rotate top underrepresented service so next iteration escapes saturated services.
+                                if not cfg.focus_services and not cfg.direction.strip():
+                                    cov = compute_service_coverage(
+                                        idea_memory.generated_ideas, PATHS.extra_memory_roots
+                                    )
+                                    remaining = {
+                                        s: c for s, c in cov.items() if s not in set(recent_run_services)
+                                    }
+                                    top_next = pick_underrepresented_services(remaining or cov, limit=1)
+                                    _record_recent_services(recent_run_services, top_next)
                                 continue
                             except Exception as exc:
                                 if _is_max_tokens_reached_error(exc):
@@ -1209,6 +1467,9 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                 continue
 
                             variation = concept.variations[0]
+                            _record_recent_services(
+                                recent_run_services, _extract_concept_curriculum_services(concept)
+                            )
                             task_dir = PATHS.game_root / variation.task_id
                             task_dir_preexisting = task_dir.exists()
                             pre_stacks = set(list_active_game_stacks("aws-game-"))
@@ -1323,11 +1584,27 @@ async def run_workflow(config: WorkflowRuntimeConfig | None = None) -> None:
                                         idea_memory.record_success(concept, task_dir=task_dir)
                                         saved_entry = idea_memory.generated_ideas.get(concept.concept)
                                         if saved_entry is not None:
-                                            embedding_store.get_or_compute(
-                                                concept.concept,
-                                                format_concept_for_embedding(saved_entry),
-                                                embedder,
-                                            )
+                                            pre_emb_count = len(usage_tracker.records)
+                                            try:
+                                                embedding_store.get_or_compute(
+                                                    concept.concept,
+                                                    format_concept_for_embedding(saved_entry),
+                                                    embedder,
+                                                    usage_tracker=usage_tracker,
+                                                    task_id=variation.task_id,
+                                                )
+                                            except TypeError:
+                                                embedding_store.get_or_compute(
+                                                    concept.concept,
+                                                    format_concept_for_embedding(saved_entry),
+                                                    embedder,
+                                                )
+                                            if len(usage_tracker.records) > pre_emb_count:
+                                                for rec in usage_tracker.records[pre_emb_count:]:
+                                                    _emit_usage_event(live_tracer, rec)
+                                                usage_tracker.write_task_trace(
+                                                    Path(PATHS.reports_root), variation.task_id
+                                                )
                                         live_tracer.emit(
                                             "iteration_success",
                                             iteration=iteration,
@@ -1521,6 +1798,12 @@ def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:
         default=env_task_type,
         help="Optional task archetype override ('create', 'modify', or 'debug').",
     )
+    parser.add_argument(
+        "--allow-static-pricing",
+        action="store_true",
+        default=False,
+        help="Explicit opt-in to static fallback Bedrock pricing if live AWS Pricing API lookup fails (default: fail fast).",
+    )
     args = parser.parse_args(argv)
     direction = _load_direction_text(args.direction, args.direction_file)
     focus_services = parse_focus_services(args.services)
@@ -1533,4 +1816,5 @@ def parse_args(argv: list[str] | None = None) -> WorkflowRuntimeConfig:
         direction=direction,
         focus_services=focus_services,
         task_type=args.task_type,
+        allow_static_pricing=args.allow_static_pricing,
     )

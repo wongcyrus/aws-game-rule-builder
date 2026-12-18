@@ -587,7 +587,9 @@ def test_workflow_runner_rejects_task_when_metadata_not_measured_or_write_fails(
 
     memory = TaskIdeasMemory(memory_file=paths.game_root / "task_ideas_memory.json")
     monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: None)
-    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda *a, **kw: {})
+    from workflow.telemetry import merge_fallback_rates
+
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda mids, **kw: merge_fallback_rates({}, mids))
     monkeypatch.setattr(runner, "load_or_rebuild_memory", lambda: memory)
     monkeypatch.setattr(runner, "BedrockEmbedder", lambda *_a, **_kw: MagicMock())
     monkeypatch.setattr(runner, "EmbeddingStore", lambda *_a, **_kw: MagicMock())

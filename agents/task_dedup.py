@@ -221,28 +221,43 @@ class BedrockEmbedder:
         """Return a normalized embedding vector, or None on error."""
         if not text.strip():
             return None
-        try:
-            truncated = text[:8000]
-            body = json.dumps(
-                {
-                    "inputText": truncated,
-                    "dimensions": self.dimensions,
-                    "normalize": True,
-                }
+        truncated = text[:8000]
+        body = json.dumps(
+            {
+                "inputText": truncated,
+                "dimensions": self.dimensions,
+                "normalize": True,
+            }
+        )
+        response = self._get_client().invoke_model(modelId=self.model_id, body=body)
+        payload = json.loads(response["body"].read())
+        if usage_tracker is not None and hasattr(usage_tracker, "record_embedding_call"):
+            toks = int(payload.get("inputTextTokenCount") or max(1, len(truncated) // 4))
+            usage_tracker.record_embedding_call(
+                task_id=task_id, model_id=self.model_id, input_tokens=toks
             )
-            response = self._get_client().invoke_model(modelId=self.model_id, body=body)
-            payload = json.loads(response["body"].read())
-            if usage_tracker is not None and hasattr(usage_tracker, "record_embedding_call"):
-                toks = int(payload.get("inputTextTokenCount") or max(1, len(truncated) // 4))
-                usage_tracker.record_embedding_call(
-                    task_id=task_id, model_id=self.model_id, input_tokens=toks
-                )
-            vector = payload.get("embedding")
-            if isinstance(vector, list) and vector:
-                return [float(x) for x in vector]
-        except Exception as exc:
-            logger.warning("Bedrock embedding failed (%s); falling back to lexical checks.", exc)
-        return None
+        vector = payload.get("embedding")
+        if isinstance(vector, list) and vector:
+            return [float(x) for x in vector]
+        raise RuntimeError(
+            f"Bedrock embedding model '{self.model_id}' returned an invalid embedding payload."
+        )
+
+
+def _call_embed(
+    embedder: Any,
+    text: str,
+    *,
+    usage_tracker: Any | None = None,
+    task_id: str = "embedding",
+) -> list[float] | None:
+    """Invoke embedder.embed while remaining compatible with 1-arg test stubs."""
+    if usage_tracker is not None:
+        try:
+            return embedder.embed(text, usage_tracker=usage_tracker, task_id=task_id)
+        except TypeError:
+            pass
+    return embedder.embed(text)
 
 
 class EmbeddingStore:
@@ -299,7 +314,15 @@ class EmbeddingStore:
     def _text_hash(text: str) -> str:
         return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
-    def get_or_compute(self, key: str, text: str, embedder: Any) -> list[float] | None:
+    def get_or_compute(
+        self,
+        key: str,
+        text: str,
+        embedder: Any,
+        *,
+        usage_tracker: Any | None = None,
+        task_id: str = "embedding",
+    ) -> list[float] | None:
         """Return cached embedding if text hash matches; otherwise compute via embedder and cache."""
         digest = self._text_hash(text)
         cached = self._vectors.get(key)
@@ -310,7 +333,7 @@ class EmbeddingStore:
 
         if embedder is None:
             return None
-        vector = embedder.embed(text)
+        vector = _call_embed(embedder, text, usage_tracker=usage_tracker, task_id=task_id)
         if vector is not None:
             self._vectors[key] = {"hash": digest, "embedding": vector}
             self.save()
@@ -458,6 +481,8 @@ def evaluate_concept_novelty(
     embedding_store: EmbeddingStore | None = None,
     cosine_threshold: float = 0.70,
     jaccard_threshold: float = 0.65,
+    usage_tracker: Any | None = None,
+    task_id: str = "embedding",
 ) -> NoveltyCheckResult:
     """Reject exact duplicates, high lexical-overlap ideas, or high cosine-similarity concepts."""
     if not existing_entries:
@@ -498,7 +523,7 @@ def evaluate_concept_novelty(
     max_match: str | None = None
     if embedder is not None:
         cand_text = format_concept_for_embedding(candidate_dict)
-        cand_vec = embedder.embed(cand_text)
+        cand_vec = _call_embed(embedder, cand_text, usage_tracker=usage_tracker, task_id=task_id)
         if cand_vec is not None:
             for key, entry in existing_entries.items():
                 if not isinstance(entry, dict):
@@ -506,9 +531,20 @@ def evaluate_concept_novelty(
                 existing_title = str(entry.get("concept") or key)
                 existing_text = format_concept_for_embedding(entry)
                 if embedding_store is not None:
-                    existing_vec = embedding_store.get_or_compute(key, existing_text, embedder)
+                    try:
+                        existing_vec = embedding_store.get_or_compute(
+                            key,
+                            existing_text,
+                            embedder,
+                            usage_tracker=usage_tracker,
+                            task_id=task_id,
+                        )
+                    except TypeError:
+                        existing_vec = embedding_store.get_or_compute(key, existing_text, embedder)
                 else:
-                    existing_vec = embedder.embed(existing_text)
+                    existing_vec = _call_embed(
+                        embedder, existing_text, usage_tracker=usage_tracker, task_id=task_id
+                    )
                 if existing_vec is None:
                     continue
                 sim = cosine_similarity(cand_vec, existing_vec)

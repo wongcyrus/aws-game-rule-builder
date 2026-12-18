@@ -71,16 +71,31 @@ def test_role_based_model_selection_and_temperature_handling():
     reviewer_cfg = cfg.STRANDS_CONFIG.create_model_for_role("reviewer").get_config()
 
     assert idea_cfg["model_id"] == "us.amazon.nova-2-lite-v1:0"
-    assert gen_cfg["model_id"] == "qwen.qwen3-coder-next"
-    assert fixer_cfg["model_id"] == "us.moonshotai.kimi-k3"
-    assert reviewer_cfg["model_id"] == "us.moonshotai.kimi-k3"
+    assert gen_cfg["model_id"] == "global.amazon.ergo-1.0"
+    assert fixer_cfg["model_id"] == "global.amazon.ergo-1.0"
+    assert reviewer_cfg["model_id"] == "global.amazon.ergo-1.0"
 
     assert idea_cfg["max_tokens"] == 4096
-    assert gen_cfg["max_tokens"] == 8192
-    assert fixer_cfg["max_tokens"] == 12000
-    assert reviewer_cfg["max_tokens"] == 8192
+    assert gen_cfg["max_tokens"] == 32768
+    assert fixer_cfg["max_tokens"] == 32768
+    assert reviewer_cfg["max_tokens"] == 32768
 
-    assert idea_cfg["temperature"] == 0.2
-    assert gen_cfg["temperature"] == 0.2
+    assert idea_cfg["temperature"] == 0.5
+    assert gen_cfg.get("temperature") is None
     assert fixer_cfg.get("temperature") is None
     assert reviewer_cfg.get("temperature") is None
+
+    assert cfg._model_supports_temperature("global.amazon.ergo-1.0") is False
+    assert cfg._model_supports_temperature("us.amazon.ergo-1.0") is False
+    assert cfg._model_supports_temperature("amazon.ergo-1.0") is False
+    assert cfg._model_supports_temperature("us.amazon.nova-2-lite-v1:0") is True
+
+    bare_cfg = cfg.StrandsModelConfig(
+        provider="bedrock",
+        region_name="us-east-1",
+        model_id="global.amazon.ergo-1.0",
+        reviewer_max_tokens=None,
+    )
+    assert bare_cfg.create_model_for_role("reviewer").get_config()["max_tokens"] == 32768
+    with pytest.raises(ValueError, match="Unknown Strands agent role"):
+        bare_cfg.create_model_for_role("unknown_role")

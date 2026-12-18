@@ -17,6 +17,9 @@ FORBIDDEN_CFN_RESOURCE_TYPES: tuple[str, ...] = (
     "AWS::EC2::EC2Fleet",
     "AWS::EC2::SpotFleet",
     "AWS::Route53::HostedZone",
+    "AWS::CertificateManager::Certificate",
+    "AWS::ApiGateway::DomainName",
+    "AWS::ApiGatewayV2::DomainName",
     "AWS::KMS::Key",
     "AWS::EC2::VPNConnection",
 )
@@ -276,7 +279,7 @@ def format_concise_policy_prompt() -> str:
         "for EC2 instance profiles, use Parameter `LabInstanceProfileName` (Default: `LabInstanceProfile`). "
         "Omit `KeyName` (no `vockey`).\n"
         "- Portability: NEVER hardcode account IDs, regions/AZs (`us-east-1`, `us-west-2a`), literal ARNs, AMI/VPC/Subnet/SG IDs, or static S3 bucket names.\n"
-        "- Forbidden CFN types: IAM User/Group/Role/Policy/InstanceProfile (service-linked OK), CodeBuild, Organizations, EC2Fleet/Spot, Route53 HostedZone, KMS Key, VPNConnection.\n"
+        "- Forbidden CFN types: IAM User/Group/Role/Policy/InstanceProfile (service-linked OK), CodeBuild, Organizations, EC2Fleet/Spot, Route53 HostedZone, ACM Certificate, API Gateway Custom Domain, KMS Key, VPNConnection.\n"
         "- EC2/ASG: nano..large On-Demand only, default tenancy, no cluster placement; max 4 ASG; EBS <=100GB (gp2/gp3/sc1/standard, NO PIOPS io1/io2).\n"
         "- RDS: lowercase Engine, nano..medium only, <=100GB, NO PIOPS, NO Enhanced Monitoring.\n"
         "- CloudTrail: no CloudWatchLogs. S3: no Object Lock. Glacier: no Vault Lock.\n"

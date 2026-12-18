@@ -1840,3 +1840,21 @@ def test_validate_task_directory_rejects_direct_cidrip_on_sg_ip_permissions(tmp_
     )
     res_ok = validate_task_directory(task_dir.name, task_dir)
     assert res_ok.is_valid is True, res_ok.reason
+
+
+def test_validate_task_directory_rejects_executable_init_py(tmp_path: Path):
+    task_dir = tmp_path / "237_sqs_init_guard"
+    _create_valid_task(task_dir)
+
+    # Bare identifier like PLACEHOLDER passes ast.parse but crashes pytest collection with NameError
+    (task_dir / "__init__.py").write_text("PLACEHOLDER\n", encoding="utf-8")
+    res_bad = validate_task_directory(task_dir.name, task_dir)
+    assert res_bad.is_valid is False
+    assert "__init__.py must be empty" in res_bad.reason
+
+    # Comments-only and docstring-only __init__.py remain valid
+    (task_dir / "__init__.py").write_text("# task package\n", encoding="utf-8")
+    assert validate_task_directory(task_dir.name, task_dir).is_valid is True
+
+    (task_dir / "__init__.py").write_text('"""SQS task package."""\n', encoding="utf-8")
+    assert validate_task_directory(task_dir.name, task_dir).is_valid is True

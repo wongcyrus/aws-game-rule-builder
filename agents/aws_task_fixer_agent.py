@@ -25,6 +25,7 @@ def get_fixer_instructions() -> str:
         "=== CRITICAL TOOL RULES ===\n"
         "- ALWAYS use `write_file` with the COMPLETE updated file content and an ABSOLUTE path.\n"
         "- NEVER use `edit_file` — full `write_file` prevents partial-match loops.\n"
+        "- **Research budget**: Read ONLY the broken files inside the target task directory (prefer `read_multiple_files` once) and start calling `write_file` within your first 10 tool calls (research tools are blocked after 16 pre-write calls).\n"
         "- Do NOT call `search_files` across sibling task directories looking for examples — everything needed for `answer_mode: \"update_setup\"` (which automatically runs `cfn.update_stack` on `stack_name` inside `deploy_answer(json_input)`) and `test_04_challenge.py` is documented in this prompt. Read/write ONLY files inside the target task directory.\n"
         "- After updating `setup.cfn.yaml`, `answer.cfn.yaml`, or `wrong_answer.cfn.yaml`, call `validate_cfn_local(task_directory, filename)` and then `validate_task_local(task_directory)` to verify all 12 files locally before finishing.\n"
         "- When `aws___search_documentation` / `aws___read_documentation` tools (AWS Knowledge MCP) are available, query official AWS documentation to verify exact CloudFormation resource properties and current AWS Management Console navigation paths/tabs/field labels rather than guessing.\n"
@@ -70,7 +71,9 @@ def create_fixer_agent(
 ) -> Agent:
     """Create the stateful Python AWS CloudFormation task fixer Strands Agent."""
     resolved_model = model or STRANDS_CONFIG.create_model_for_role("fixer")
-    tool_hooks = hooks or LoggingToolHooks(max_tool_calls=40, max_identical_calls=2)
+    tool_hooks = hooks or LoggingToolHooks(
+        max_tool_calls=60, max_identical_calls=2, max_pre_write_research_calls=16
+    )
     offloader = ContextOffloader(
         storage=InMemoryStorage(),
         max_result_tokens=2500,

@@ -53,6 +53,10 @@ def test_strands_agent_factories_create_agents():
     assert fs.name == "FileSystemAgent"
     assert isinstance(gen.tool_hooks, LoggingToolHooks)
     assert isinstance(fixer.tool_hooks, LoggingToolHooks)
+    assert gen.tool_hooks.max_tool_calls == 75
+    assert gen.tool_hooks.max_pre_write_research_calls == 18
+    assert fixer.tool_hooks.max_tool_calls == 60
+    assert fixer.tool_hooks.max_pre_write_research_calls == 16
     assert any(isinstance(p, ContextOffloader) for p in gen._plugin_registry._plugins.values())
     assert any(isinstance(p, ContextOffloader) for p in fixer._plugin_registry._plugins.values())
     assert any(isinstance(p, AgentSkills) for p in gen._plugin_registry._plugins.values())

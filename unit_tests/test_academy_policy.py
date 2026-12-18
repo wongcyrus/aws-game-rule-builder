@@ -10,11 +10,17 @@ def test_forbidden_resource_types():
             "R2": {"Type": "AWS::EC2::EC2Fleet"},
             "R3": {"Type": "AWS::EC2::VPNConnection"},
             "R4": {"Type": "AWS::IAM::ServiceLinkedRole"},
+            "R5": {"Type": "AWS::CertificateManager::Certificate"},
+            "R6": {"Type": "AWS::ApiGateway::DomainName"},
+            "R7": {"Type": "AWS::ApiGatewayV2::DomainName"},
         }
     )
     assert any("AWS::IAM::Role" in v for v in violations)
     assert any("AWS::EC2::EC2Fleet" in v for v in violations)
     assert any("AWS::EC2::VPNConnection" in v for v in violations)
+    assert any("AWS::CertificateManager::Certificate" in v for v in violations)
+    assert any("AWS::ApiGateway::DomainName" in v for v in violations)
+    assert any("AWS::ApiGatewayV2::DomainName" in v for v in violations)
     assert not any("ServiceLinkedRole" in v for v in violations)
 
 

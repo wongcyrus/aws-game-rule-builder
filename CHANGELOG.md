@@ -2,6 +2,27 @@
 
 All notable changes to the Strands Python AWS Game Rule Builder are documented here.
 
+## [2026-12-18] — Amazon Ergo 1.0 (`global.amazon.ergo-1.0`) Migration, Fail-Fast Live Pricing & Live-Run Hardening
+
+### Changed & Migrated
+- **Amazon Ergo 1.0 Role Routing (`agents/config.py`, `.env.example`, `README.md`, `docs/ARCHITECTURE.md`)**:
+  - Migrated `generator`, `fixer`, and `reviewer` from `qwen.qwen3-coder-next` / `us.moonshotai.kimi-k3` to **`global.amazon.ergo-1.0`** (`max_tokens=32768`, 10% cheaper than `us.amazon.ergo-1.0`, implicit multi-turn prompt caching at `$0.03/1M` cache reads / `$1.25/1M` 30m cache writes), while keeping `idea` on `us.amazon.nova-2-lite-v1:0` (`4096`, `STRANDS_IDEA_TEMPERATURE=0.5`) and `embedding` on `amazon.titan-embed-text-v2:0`.
+  - Added `"amazon.ergo"` / `"ergo-1.0"` to `_model_supports_temperature()` so Bedrock Converse `temperature` is automatically omitted; kept `cache_prompt=None` / `cache_tools=None` / no `CacheConfig(strategy="anthropic")` so Ergo's implicit multi-turn caching runs cleanly without `ValidationException`.
+  - **Live Account B Benchmark (`5` tasks verified across all 3 pytest modes + Gate 1 `metadata.json`, `$2.61` total spend, `0` leftover stacks)**: Cut average cost per passing task from **`$1.490/task`** (`$1.701/task` w/ Skills) to **`$0.272/task` (`-81.8%` / `-84.0%`)**, raised post-fix zero-shot pass rate from **`10.4%` to `75.0%`** (3 consecutive 0-retry passes: `245_secretsmanager`, `248_sns`, `251_rds`), and achieved **`90.7%` Generator / `90.5%` Fixer** prompt cache hit rates.
+
+### Added & Hardened
+- **Strict Fail-Fast Live AWS Pricing API & Lossless Cost Tracking (`workflow/telemetry.py`, `workflow/runner.py`, `agents/aws_task_reviewer_agent.py`, `workflow/idea_generator.py`, `agents/task_dedup.py`, `scripts/bedrock_cost_report.py`)**:
+  - Added `"Amazon Ergo 1.0"` (`_PRICING_MODEL_PATTERNS`) and live `amazon.titan-embed-text-v2:0` lookup (`Field="titanModel", Value="TitanEmbeddingsV2-Text-input"`), accepted explicit `$0.00` `cache_write` SKUs (Nova 2 Lite), and removed silent cross-tier `global.` ↔ `us.` SKU mixing in `_fetch_model_rates_from_pricing()`.
+  - Removed `_CONSERVATIVE_UNPRICED_FALLBACK` (`$5/$25`) and enforced fail-fast startup pricing verification across all 5 active models (`--allow-static-pricing` opt-in for offline runs only); strict `UsageTracker` raises `RuntimeError` immediately if any billed model or observed `cache_read`/`cache_write` token lacks a price entry.
+  - Added `_record_partial_agent_usage()` in `try/finally` and `on_retry` (before `_reset_agent_hooks` clears metrics) across `generator`, `fixer`, `reviewer`, and `idea`; persisted failed `idea` traces; wired `usage_tracker` into `BedrockEmbedder.embed()`; re-tagged `idea` + `embedder` records with final allocated `task_id`; made `write_task_trace()` merge-preserving across `run_id`s; and emitted `cache_read_tokens` / `cache_write_tokens` to `trace_events.jsonl`.
+  - Removed silent exception swallowing in `review_task_fairness()`, `_invoke_idea_agent_once()`, `BedrockEmbedder.embed()`, and `create_model_for_role()`.
+  - Upgraded `scripts/bedrock_cost_report.py` with `ce:GetDimensionValues` multi-service Bedrock discovery (`Amazon Bedrock`, `Amazon Bedrock Service`, `Amazon Bedrock AgentCore`, Marketplace Bedrock services), `UsageQuantity` + effective `$/1M` rates, and `--include-credits` Pre-Credit Usage vs. Credits / Net Invoice reporting.
+- **Four Live-Run Reliability Fixes (`agents/aws_task_validator.py`, `agents/logging_middleware.py`, `agents/academy_policy.py`, `agents/aws_task_generator_agent.py`, `agents/aws_task_fixer_agent.py`, `workflow/idea_generator.py`, `workflow/runner.py`)**:
+  - Added `_validate_init_py()` rejecting bare placeholder identifiers (e.g. `PLACEHOLDER`) in `__init__.py` before pytest collection.
+  - Bumped tool budgets (Generator `45 -> 75`, Fixer `40 -> 60`) and added a pre-write research cap (`18`/`16` read/search calls with `0` writes) forcing Ergo parallel read bursts to transition to `write_file`.
+  - Banned unfeasible Learner Lab ACM/Custom Domain resources (`AWS::CertificateManager::Certificate`, `AWS::ApiGateway::DomainName`, `AWS::ApiGatewayV2::DomainName`) in policy + pre-generation idea filter, added cross-iteration and per-attempt service rotation, and added `_reset_idea_agent_between_attempts()` so rejected idea retries never trip `[TOOL GUARD]`.
+  - Bumped Ergo `max_tokens` from `16384 -> 32768` after live runs hit `MaxTokensReachedException` on complex SSM/Glue tasks, expanding offline unit tests to **183 passing tests**.
+
 ## [2026-12-12] — Mandatory Two-Tier `challenge.md`, Complexity `marks` & Instructor-Directed Topic Generation
 
 ### Added & Hardened

@@ -99,7 +99,7 @@ class Paths:
 def _model_supports_temperature(model_id: str) -> bool:
     """Return False for reasoning models that reject the temperature parameter in Bedrock Converse."""
     lowered = model_id.lower()
-    return not any(token in lowered for token in ("kimi-k3", "deepseek.r1"))
+    return not any(token in lowered for token in ("kimi-k3", "deepseek.r1", "amazon.ergo", "ergo-1.0"))
 
 
 @dataclass(frozen=True)
@@ -116,6 +116,7 @@ class StrandsModelConfig:
     generator_model_id: str | None = None
     fixer_model_id: str | None = None
     idea_max_tokens: int | None = None
+    idea_temperature: float | None = None
     generator_max_tokens: int | None = None
     fixer_max_tokens: int | None = None
     reviewer_model_id: str | None = None
@@ -164,6 +165,11 @@ class StrandsModelConfig:
             return self.create_model(
                 model_id=self.idea_model_id or self.model_id,
                 max_tokens=self.idea_max_tokens or self.max_tokens,
+                temperature=(
+                    self.idea_temperature
+                    if self.idea_temperature is not None
+                    else self.temperature
+                ),
             )
         if normalized == "generator":
             return self.create_model(
@@ -178,9 +184,11 @@ class StrandsModelConfig:
         if normalized == "reviewer":
             return self.create_model(
                 model_id=self.reviewer_model_id or self.fixer_model_id or self.model_id,
-                max_tokens=self.reviewer_max_tokens or 8192,
+                max_tokens=self.reviewer_max_tokens or 32768,
             )
-        return self.create_model()
+        raise ValueError(
+            f"Unknown Strands agent role {role!r}; expected 'idea', 'generator', 'fixer', or 'reviewer'."
+        )
 
 
 @dataclass(frozen=True)
@@ -298,13 +306,14 @@ STRANDS_CONFIG = StrandsModelConfig(
     max_tokens=int(_optional_env("STRANDS_MAX_TOKENS", "4096")),
     temperature=float(_optional_env("STRANDS_TEMPERATURE", "0.2")),
     idea_model_id=_optional_env("STRANDS_IDEA_MODEL_ID", "us.amazon.nova-2-lite-v1:0"),
-    generator_model_id=_optional_env("STRANDS_GENERATOR_MODEL_ID", "qwen.qwen3-coder-next"),
-    fixer_model_id=_optional_env("STRANDS_FIXER_MODEL_ID", "us.moonshotai.kimi-k3"),
+    generator_model_id=_optional_env("STRANDS_GENERATOR_MODEL_ID", "global.amazon.ergo-1.0"),
+    fixer_model_id=_optional_env("STRANDS_FIXER_MODEL_ID", "global.amazon.ergo-1.0"),
     idea_max_tokens=int(_optional_env("STRANDS_IDEA_MAX_TOKENS", "4096")),
-    generator_max_tokens=int(_optional_env("STRANDS_GENERATOR_MAX_TOKENS", "8192")),
-    fixer_max_tokens=int(_optional_env("STRANDS_FIXER_MAX_TOKENS", "12000")),
-    reviewer_model_id=_optional_env("STRANDS_REVIEWER_MODEL_ID", "us.moonshotai.kimi-k3"),
-    reviewer_max_tokens=int(_optional_env("STRANDS_REVIEWER_MAX_TOKENS", "8192")),
+    idea_temperature=float(_optional_env("STRANDS_IDEA_TEMPERATURE", "0.5")),
+    generator_max_tokens=int(_optional_env("STRANDS_GENERATOR_MAX_TOKENS", "32768")),
+    fixer_max_tokens=int(_optional_env("STRANDS_FIXER_MAX_TOKENS", "32768")),
+    reviewer_model_id=_optional_env("STRANDS_REVIEWER_MODEL_ID", "global.amazon.ergo-1.0"),
+    reviewer_max_tokens=int(_optional_env("STRANDS_REVIEWER_MAX_TOKENS", "32768")),
     embedding_model_id=_optional_env(
         "STRANDS_EMBEDDING_MODEL_ID", "amazon.titan-embed-text-v2:0"
     ),

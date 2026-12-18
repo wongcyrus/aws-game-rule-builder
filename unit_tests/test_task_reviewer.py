@@ -84,6 +84,48 @@ def test_review_task_fairness_extracts_structured_output(tmp_path: Path):
     assert review == expected
     assert raw.structured_output is expected
 
+    # Fallback .structured_output() path still preserves event_loop_metrics for UsageTracker
+    from strands.telemetry.metrics import EventLoopMetrics
+
+    class FallbackReviewer:
+        def __init__(self) -> None:
+            self.event_loop_metrics = EventLoopMetrics(
+                cycle_count=1,
+                accumulated_usage={"inputTokens": 50, "outputTokens": 400, "totalTokens": 450},
+            )
+
+        def structured_output(self, _cls, _prompt):
+            return expected
+
+    rev2, raw2 = review_task_fairness(FallbackReviewer(), task_dir)
+    assert rev2 == expected
+    assert raw2.metrics.accumulated_usage["outputTokens"] == 400
+
+    # Fail-fast: a callable reviewer raising TypeError/RuntimeError or returning invalid output must NOT silently re-invoke structured_output
+    class FailingCallableReviewer:
+        def __init__(self, exc: Exception | None = None) -> None:
+            self.exc = exc
+            self.structured_called = False
+
+        def __call__(self, _prompt: str):
+            if self.exc is not None:
+                raise self.exc
+            return SimpleNamespace(structured_output=None)
+
+        def structured_output(self, _cls, _prompt):
+            self.structured_called = True
+            return expected
+
+    boom_reviewer = FailingCallableReviewer(RuntimeError("ValidationException"))
+    with pytest.raises(RuntimeError, match="ValidationException"):
+        review_task_fairness(boom_reviewer, task_dir)
+    assert boom_reviewer.structured_called is False
+
+    empty_reviewer = FailingCallableReviewer(None)
+    with pytest.raises(ValueError, match="failed to produce"):
+        review_task_fairness(empty_reviewer, task_dir)
+    assert empty_reviewer.structured_called is False
+
 
 def test_classify_failure_stage():
     assert (

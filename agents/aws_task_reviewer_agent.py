@@ -1,5 +1,6 @@
 """Isolated Task Fairness & Contract Reviewer Agent (AWS Strands)."""
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
@@ -142,16 +143,18 @@ def review_task_fairness(
     raw_result = None
     review = None
 
-    try:
+    if callable(reviewer_agent):
         raw_result = reviewer_agent(prompt)
         review = getattr(raw_result, "structured_output", None)
-    except TypeError:
-        raw_result = None
-
-    if not isinstance(review, TaskFairnessReview) and hasattr(reviewer_agent, "structured_output"):
+    elif hasattr(reviewer_agent, "structured_output"):
         review = reviewer_agent.structured_output(TaskFairnessReview, prompt)
-        if raw_result is None:
+        agent_metrics = getattr(reviewer_agent, "event_loop_metrics", None)
+        if agent_metrics is not None:
+            raw_result = SimpleNamespace(structured_output=review, metrics=agent_metrics)
+        else:
             raw_result = review
+    else:
+        raise TypeError("reviewer_agent must be callable or implement structured_output().")
 
     if not isinstance(review, TaskFairnessReview):
         raise ValueError(

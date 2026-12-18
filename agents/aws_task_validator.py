@@ -1970,6 +1970,28 @@ def _validate_test_05_check(check_path: Path, session_keys: set[str]) -> list[st
     return errors
 
 
+def _validate_init_py(init_path: Path) -> list[str]:
+    """Ensure __init__.py is empty or contains only comments/module docstring (never bare PLACEHOLDER text)."""
+    source = init_path.read_text(encoding="utf-8")
+    try:
+        tree = ast.parse(source, filename=str(init_path))
+    except SyntaxError:
+        return []  # Already reported by _validate_python_ast
+    if not tree.body:
+        return []
+    if (
+        len(tree.body) == 1
+        and isinstance(tree.body[0], ast.Expr)
+        and isinstance(tree.body[0].value, ast.Constant)
+        and isinstance(tree.body[0].value.value, str)
+    ):
+        return []
+    return [
+        "__init__.py must be empty (or contain only comments/module docstring); "
+        "remove executable statements or placeholder identifiers like PLACEHOLDER that crash pytest collection"
+    ]
+
+
 def validate_task_directory(task_id: str, task_directory: str | Path) -> ValidationResult:
     """Validate required files, session.json, Python AST, Jinja syntax, and CFN templates."""
     task_dir = Path(task_directory)
@@ -2078,6 +2100,8 @@ def validate_task_directory(task_id: str, task_directory: str | Path) -> Validat
             _validate_portability(py_file, py_text, check_region=True, check_aws_ids=True)
         )
         errors.extend(_validate_no_cross_task_references(py_file, py_text, task_dir.name))
+        if py_file.name == "__init__.py":
+            errors.extend(_validate_init_py(py_file))
         if py_file.name.startswith("test_"):
             errors.extend(_validate_no_hardcoded_resource_names_in_python(py_file))
             errors.extend(_validate_botocore_exceptions_and_paginators(py_file))

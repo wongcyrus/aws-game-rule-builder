@@ -172,7 +172,9 @@ async def test_run_workflow_gracefully_recovers_from_idea_value_error_and_max_to
 
     memory = TaskIdeasMemory(memory_file=paths.game_root / "task_ideas_memory.json")
     monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: None)
-    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda *a, **kw: {})
+    from workflow.telemetry import merge_fallback_rates
+
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda mids, **kw: merge_fallback_rates({}, mids))
     monkeypatch.setattr(runner, "load_or_rebuild_memory", lambda: memory)
     monkeypatch.setattr(runner, "BedrockEmbedder", lambda *_a, **_kw: MagicMock())
     monkeypatch.setattr(runner, "EmbeddingStore", lambda *_a, **_kw: MagicMock())
@@ -304,6 +306,137 @@ async def test_run_workflow_gracefully_recovers_from_idea_value_error_and_max_to
     assert (paths.game_root / "203_sqs_redrive_debug").exists()
     assert "SNS Filter Policy Debug" not in memory.generated_ideas
     assert "SQS Redrive Policy Debug" in memory.generated_ideas
+
+
+@pytest.mark.asyncio
+async def test_run_workflow_persists_trace_when_idea_phase_fails(tmp_path: Path, monkeypatch):
+    import json as _json
+    from strands.telemetry.metrics import EventLoopMetrics
+
+    paths = _patch_paths(monkeypatch, tmp_path)
+    paths.game_root.mkdir(parents=True, exist_ok=True)
+    memory = TaskIdeasMemory(memory_file=paths.game_root / "task_ideas_memory.json")
+    monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: None)
+    from workflow.telemetry import merge_fallback_rates
+
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda mids, **kw: merge_fallback_rates({}, mids))
+    monkeypatch.setattr(runner, "load_or_rebuild_memory", lambda: memory)
+    monkeypatch.setattr(runner, "BedrockEmbedder", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(runner, "EmbeddingStore", lambda *_a, **_kw: MagicMock())
+    monkeypatch.setattr(runner, "run_aws_preflight_check", lambda: _preflight())
+    monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
+
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def list_tools_sync(self):
+            return []
+
+    class _DocsCtx:
+        def __enter__(self):
+            return []
+
+        def __exit__(self, *a):
+            return False
+
+    fake_idea_agent = MagicMock()
+    fake_idea_agent.event_loop_metrics = EventLoopMetrics()
+    fake_idea_agent.model.get_config.return_value = {"model_id": "us.amazon.nova-2-lite-v1:0"}
+
+    monkeypatch.setattr(runner, "create_filesystem_mcp_client", lambda: _Ctx())
+    monkeypatch.setattr(runner, "optional_aws_knowledge_tools", lambda enabled=True: _DocsCtx())
+    monkeypatch.setattr(runner, "create_idea_agent", lambda: fake_idea_agent)
+    monkeypatch.setattr(runner, "create_generator_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_fixer_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_reviewer_agent", lambda: MagicMock())
+
+    async def failing_idea(*_a, **kw):
+        fake_idea_agent.event_loop_metrics = EventLoopMetrics(
+            cycle_count=1,
+            accumulated_usage={"inputTokens": 2000, "outputTokens": 300, "totalTokens": 2300},
+        )
+        raise ValueError("exhausted novelty retries")
+
+    monkeypatch.setattr(runner, "generate_task_idea", failing_idea)
+
+    await runner.run_workflow(
+        runner.WorkflowRuntimeConfig(iterations=1, max_retries=1, stop_file=None)
+    )
+    failed_trace = (
+        paths.reports_root
+        / "reports"
+        / "artifacts"
+        / "idea_failed_iter_001"
+        / "usage_trace.json"
+    )
+    assert failed_trace.exists()
+    payload = _json.loads(failed_trace.read_text(encoding="utf-8"))
+    assert payload["summary"]["total_calls"] == 1
+    assert payload["summary"]["input_tokens"] == 2000
+
+
+@pytest.mark.asyncio
+async def test_run_workflow_fails_fast_when_live_pricing_missing_unless_opt_in(
+    tmp_path: Path, monkeypatch
+):
+    paths = _patch_paths(monkeypatch, tmp_path)
+    paths.game_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: None)
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda *a, **kw: {})
+
+    assert runner.parse_args([]).allow_static_pricing is False
+    assert runner.parse_args(["--allow-static-pricing"]).allow_static_pricing is True
+
+    # Default fail-fast: raises RuntimeError before touching MCP/agents
+    mcp_called = {"n": 0}
+    monkeypatch.setattr(
+        runner,
+        "create_filesystem_mcp_client",
+        lambda: mcp_called.__setitem__("n", mcp_called["n"] + 1),
+    )
+    with pytest.raises(RuntimeError, match="Missing live AWS Pricing API rates"):
+        await runner.run_workflow(
+            runner.WorkflowRuntimeConfig(iterations=0, stop_file=None)
+        )
+    assert mcp_called["n"] == 0
+
+    # Explicit opt-in --allow-static-pricing resolves static rates and proceeds cleanly
+    class _Ctx:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def list_tools_sync(self):
+            return []
+
+    class _DocsCtx:
+        def __enter__(self):
+            return []
+
+        def __exit__(self, *a):
+            return False
+
+    monkeypatch.setattr(runner, "load_or_rebuild_memory", lambda: TaskIdeasMemory(memory_file=paths.game_root / "m.json"))
+    monkeypatch.setattr(runner, "BedrockEmbedder", lambda: MagicMock())
+    monkeypatch.setattr(runner, "EmbeddingStore", lambda _p: MagicMock())
+    monkeypatch.setattr(runner, "create_filesystem_mcp_client", lambda: _Ctx())
+    monkeypatch.setattr(runner, "optional_aws_knowledge_tools", lambda enabled=True: _DocsCtx())
+    monkeypatch.setattr(runner, "create_idea_agent", lambda: MagicMock())
+    monkeypatch.setattr(runner, "create_generator_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_fixer_agent", lambda mcp_tools=None: MagicMock())
+    monkeypatch.setattr(runner, "create_reviewer_agent", lambda: MagicMock())
+
+    await runner.run_workflow(
+        runner.WorkflowRuntimeConfig(
+            iterations=0, stop_file=None, allow_static_pricing=True
+        )
+    )
 
 
 def test_run_single_task_workflow_extracts_live_phase_estimates_from_junit(

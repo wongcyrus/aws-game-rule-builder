@@ -11,19 +11,34 @@ Generated rules and CloudFormation solution templates (`answer.cfn.yaml`) are **
 1. **`aws-game-rule-builder`** *(this repo, [`wongcyrus/aws-game-rule-builder`](https://github.com/wongcyrus/aws-game-rule-builder))*: Strands AI agents, CFN/portability/Academy validator, Titan V2 deduplication engine, `TaskLessonsMemory`, live Bedrock cost accounting, `pytest` runner, and workflow orchestrator.
 2. **[`aws-game-rule-sample`](https://github.com/wongcyrus/aws-game-rule-sample)** *(public)*: Self-contained `conftest.py` (with `AWS_GAME_SESSION_JSON` runtime override), `helper/aws_cfn_helper.py` (including `update_setup` support), offline `static_tests/test_cfn_static.py`, and 3 public sample tasks demonstrating all 3 archetypes (`tests/sample/001_sqs_queue_basic/` create, `002_sqs_fix_visibility_timeout/` modify, `003_lambda_dynamodb_debug/` debug + `test_04_challenge.py`). Automatically downloaded as a GitHub zip by `The-Legend-of-AWS-Warrior` CDK (`npm run build -- --stateful`).
 3. **`aws-game-rule-private`** *(private)*: Live generated private assignment tasks (`tests/game01/`), `task_ideas_memory.json`, `task_lessons.json`, `unsuccessful/game01/`, and offline `static_tests/test_cfn_static.py`. Uploaded separately into `GameSourceBucket` via `src/StatefulGrader/scripts/upload_game_source.py`.
-4. **[`The-Legend-of-AWS-Warrior`](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior)** *(runtime, CDK & frontend)*: Runs the deployed native Python 3.14 Platform APIs & Durable Stateful WebSocket Grader (`src/StatefulGrader`) and AWS Warrior V2 Pass/Fail mission UI (`web-game/game-v2.html`), consuming `sources/sample.zip` (CDK asset) and private packs registered in `GraderConfigTable`. See [**Part 5 — Playing Real AWS Labs Inside a 3D Action RPG**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART5_AWS_MISSIONS_IN_THE_3D_RPG.md), [**Part 6 — Inside the Serverless Stateful Grader**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART6_SERVERLESS_DURABLE_STATEFUL_GRADER.md), [**Part 7 — Autonomous AWS Mission Generation**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART7_AWS_GAME_RULE_GENERATION.md), and [**Part 8 — Loop Engineering, Cost Optimization & Bug Fixes**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART8_LOOP_ENGINEERING_COST_AND_BUGFIXES.md).
+4. **[`The-Legend-of-AWS-Warrior`](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior)** *(runtime, CDK & frontend)*: Runs the deployed native Python 3.14 Platform APIs & Durable Stateful WebSocket Grader (`src/StatefulGrader`) and AWS Warrior V2 Pass/Fail mission UI (`web-game/game-v2.html`), consuming `sources/sample.zip` (CDK asset) and private packs registered in `GraderConfigTable`. See [**Part 5 — Playing Real AWS Labs Inside a 3D Action RPG**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART5_AWS_MISSIONS_IN_THE_3D_RPG.md), [**Part 6 — Inside the Serverless Stateful Grader**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART6_SERVERLESS_DURABLE_STATEFUL_GRADER.md), [**Part 7 — Autonomous AWS Mission Generation**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART7_AWS_GAME_RULE_GENERATION.md), [**Part 8 — Loop Engineering, Cost Optimization & Bug Fixes**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART8_LOOP_ENGINEERING_COST_AND_BUGFIXES.md), and [**Part 13 — Amazon Ergo 1.0 Migration, Fail-Fast Pricing & Live Benchmark**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART13_AMAZON_ERGO_MIGRATION_FAILFAST_COST_AND_QUALITY.md).
 
 Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST_ROOTDIR`, `AWS_RULE_GAME_NAME`, and `AWS_RULE_UNSUCCESSFUL_ROOT`.
 
 ## Dual-Account & Role-Based Bedrock Models
 
 1. **Account A — Generator / AI Account (`STRANDS_AWS_*`)**: Runs Bedrock inference on your host profile with per-role models:
-   - **Idea Agent (`STRANDS_IDEA_MODEL_ID`)**: `us.amazon.nova-2-lite-v1:0` (`4096` max tokens) — structured concept JSON (`AwsTaskConcept`).
-   - **Generator Agent (`STRANDS_GENERATOR_MODEL_ID`)**: `qwen.qwen3-coder-next` (`8192` max tokens) — multi-file CFN, Markdown, and `boto3` test authoring.
-   - **Fixer Agent (`STRANDS_FIXER_MODEL_ID`)**: `us.moonshotai.kimi-k3` (`12000` max tokens; `temperature` is automatically omitted as required by Bedrock Converse for Kimi K3) — targeted fault-isolated diagnosis and patching.
-   - **Reviewer Agent (`STRANDS_REVIEWER_MODEL_ID`)**: `us.moonshotai.kimi-k3` (`8192` max tokens, read-only isolated agent) — audits alignment between `instruction.md`, CFN templates, and `test_05_check.py` via Pydantic structured output (`TaskFairnessReview`).
-   - **Embeddings (`STRANDS_EMBEDDING_MODEL_ID`)**: `amazon.titan-embed-text-v2:0` (512 dimensions, normalized) — semantic similarity deduplication.
+   - **Idea Agent (`STRANDS_IDEA_MODEL_ID`)**: `us.amazon.nova-2-lite-v1:0` (`4096` max tokens, `STRANDS_IDEA_TEMPERATURE=0.5`) — structured concept JSON (`AwsTaskConcept`) with per-attempt hook/history reset and cross-iteration service rotation.
+   - **Generator Agent (`STRANDS_GENERATOR_MODEL_ID`)**: `global.amazon.ergo-1.0` (`32768` max tokens; `temperature` automatically omitted; implicit multi-turn prompt caching at `$0.03/1M` cache reads / `$1.25/1M` 30m cache writes; `max_tool_calls=75`, `max_pre_write_research_calls=18`) — multi-file CFN, Markdown, and `boto3` test authoring.
+   - **Fixer Agent (`STRANDS_FIXER_MODEL_ID`)**: `global.amazon.ergo-1.0` (`32768` max tokens; `temperature` automatically omitted as required by Bedrock Converse for Ergo 1.0; `max_tool_calls=60`, `max_pre_write_research_calls=16`) — targeted fault-isolated diagnosis and patching.
+   - **Reviewer Agent (`STRANDS_REVIEWER_MODEL_ID`)**: `global.amazon.ergo-1.0` (`32768` max tokens, read-only isolated agent) — audits alignment between `challenge.md`, `instruction.md`, CFN templates, and `test_05_check.py` via Pydantic structured output (`TaskFairnessReview`).
+   - **Embeddings (`STRANDS_EMBEDDING_MODEL_ID`)**: `amazon.titan-embed-text-v2:0` (512 dimensions, normalized, live-priced via AWS Price List API `titanModel`) — semantic similarity deduplication.
 2. **Account B — Verification Account (`AWS_TEST_CONFIG_PATH` / `ACADEMY_AWS_*`)**: Isolated 4-hour AWS Academy Learner Lab session credentials for preflight checks, CFN stack deploy/cleanup, and live `pytest` + `SKIP_ANSWER_TESTS=True` negative proof. For non-Academy AWS accounts, set `LAB_ROLE_ARN` or `AWS_GAME_ROLE_ARN` to override the default `arn:aws:iam::<account_id>:role/LabRole`.
+
+## Verified Before vs. After Benchmark (`global.amazon.ergo-1.0`)
+
+Live end-to-end Account B validation (3-mode pytest `full_answer` + `skip_answer` + `wrong_answer` + Gate 1 `metadata.json` + zero leftover CFN stacks, using strict fail-fast live AWS Price List API rates with zero `--allow-static-pricing` fallbacks):
+
+| Metric | Previous Stack (`Nova 2 Lite + Qwen3 Coder Next + Kimi K3`) | Current Stack (`Nova 2 Lite + global.amazon.ergo-1.0`) | Delta |
+|---|---:|---:|---:|
+| **Avg USD / passing task (all post-fix)** | `$1.490/task` *(48 tasks)* | **`$0.272/task`** *(5 live Account B tasks)* | **`-81.8%`** |
+| **Avg USD / passing task (w/ AgentSkills + `challenge.md`)** | `$1.701/task` *(32 latest tasks)* | **`$0.272/task`** | **`-84.0%`** |
+| **Zero-shot pass rate (`0` Fixer retries)** | `10.4%` *(5/48)* | **`75.0%`** *(3/4 post-fix: Secrets Manager, SNS, RDS)* | **`+64.6 pp`** |
+| **Generator prompt cache hit rate** | `0.0%` *(Qwen3 uncached)* | **`90.7%`** *(`4.73M` cache-read @ `$0.03/1M`)* | **`+90.7 pp`** |
+| **Fixer prompt cache hit rate** | `91.7%` *(Kimi K3 @ `$0.33/1M` cr / `$16.50/1M` out)* | **`90.5%`** *(`2.19M` cr @ `$0.03/1M` / `$3.00/1M` out)* | **5.5×–11× cheaper** |
+| **Total live Account B validation spend** | `$71.52` *(48 tasks)* | **`$2.61` total** *(5 verified tasks + stopped canary/pre-fix runs, `0` leftover stacks)* | **Well under `$5` cap** |
+
+Verified live Account B tasks (`$0.198–$0.458/task`, all 3 pytest modes + Gate 1 PASS): `236_sqs_delay_beginner` (`$0.198`), `242_ecr_image_scanning_debug_beginner` (`$0.458`, 1 Fixer retry), `245_secretsmanager_rotation_debug_beginner` (`$0.267`, **0 retries**), `248_sns_filter_policy_beginner` (`$0.236`, **0 retries**), and `251_rds_parameter_group_beginner` (`$0.201`, **0 retries**). See [**Part 13**](https://github.com/wongcyrus/The-Legend-of-AWS-Warrior/blob/main/docs/blog/PART13_AMAZON_ERGO_MIGRATION_FAILFAST_COST_AND_QUALITY.md) for the complete analysis.
 
 ## Validation, Grounding, Fairness & Telemetry
 
@@ -34,11 +49,16 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
   - Auto-discovers official skills portably across `AWS_SKILLS_DIRS`, `.aws-skills/`, and user-home tool directories (`~/.gemini/config/skills`, `~/.claude/skills`, `~/.kiro/skills`, `~/.agents/skills`, `~/.agent/skills`). On a brand-new machine with zero external skills installed, run `.venv/bin/python scripts/sync_aws_skills.py` to download the curated official skills into gitignored `.aws-skills/` using Python stdlib only.
 - **Isolated Fairness & Contract Reviewer (`agents/aws_task_reviewer_agent.py`)**:
   - When `ENABLE_FAIRNESS_REVIEW=true` (default), `TaskFairnessReviewerAgent` runs read-only before AWS CloudFormation deployment to verify `instruction.md`, CFN templates, and `test_05_check.py` match (`undocumented_assertions`, `untested_requirements`, `student_solvable_via_console`, no hallucinated external ARNs). Rejections short-circuit expensive AWS deploy time and route targeted feedback (`instruction`, `cfn`, `check_test`) to the Fixer.
-- **Live Strands OpenTelemetry, Real-Time Progress Stream & Cost Accounting (`workflow/telemetry.py`, `scripts/bedrock_cost_report.py`)**:
+- **Fail-Fast Live Pricing, OpenTelemetry, Real-Time Progress Stream & Cost Reconciliation (`workflow/telemetry.py`, `workflow/runner.py`, `scripts/bedrock_cost_report.py`)**:
   - Wraps each iteration (`workflow.iteration`) and phase (`phase.preflight`, `phase.idea`, `phase.generate`, `phase.validate`, `phase.fairness_review`, `phase.pytest`, `phase.skip_answer`, `phase.wrong_answer`, `phase.fix`) in nested OpenTelemetry spans so Strands `invoke_agent`, `chat`, and `execute_tool` spans nest under one task trace, calling `force_flush()` after every phase when `OTEL_EXPORTER_OTLP_ENDPOINT` / `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` / `STRANDS_TRACE_CONSOLE=1` is set.
-  - Continuously streams every Strands tool call, phase transition, token/USD update, and iteration outcome to `<reports_root>/reports/trace_events.jsonl` (append-flushed) and atomically updates `<reports_root>/reports/live_progress.json` (including active OTel `trace_id`, current task/phase/tool, completed/failed counts, and cumulative tokens/USD).
-  - Fetches live on-demand Bedrock per-1M-token rates from the AWS Price List API (`pricing:GetProducts` in `us-east-1`, cached in memory with static fallback rates) to calculate per-call and per-task USD spend across `input`, `output`, `cache_read`, and `cache_write` tokens, writing `usage_trace.json` under `reports/artifacts/<task_id>/`.
-  - Run `.venv/bin/python scripts/bedrock_cost_report.py --days 7` to reconcile against actual billed Account A charges via AWS Cost Explorer (`ce:GetCostAndUsage`, excluding Credits/Refunds).
+  - Continuously streams every Strands tool call, phase transition, token/cache/USD update (`input_tokens`, `output_tokens`, `cache_read_tokens`, `cache_write_tokens`), and iteration outcome to `<reports_root>/reports/trace_events.jsonl` (append-flushed) and atomically updates `<reports_root>/reports/live_progress.json`.
+  - **Fail-Fast Live AWS Price List API**: At startup (before spending any Bedrock tokens), `load_bedrock_price_table(..., strict=True)` resolves exact-tier on-demand rates (`global.` matches Global SKUs only; regional `us.`/base matches Regional SKUs only — zero cross-tier mixing!) for all 5 active models (`Amazon Ergo 1.0`, `Nova 2.0 Lite` incl. explicit `$0.00` cache-write SKU, and `TitanEmbeddingsV2-Text-input` via `titanModel`). Uncatalogued models, missing tier SKUs, or billed `cache_read`/`cache_write` tokens lacking a cache rate raise `RuntimeError` immediately (no silent `$5/$25` fallback unless explicitly opting in via `--allow-static-pricing` for offline runs).
+  - **Lossless Trace & Retry Billing**: Records partial `agent.event_loop_metrics` inside `try/finally` and inside `on_retry` *before* `_reset_agent_hooks(clear_history=True)` clears metrics (so `MaxTokensReachedException`, transient retries, and failed `idea` iterations are always billed), wires `usage_tracker` into `BedrockEmbedder.embed()`, re-tags `idea` + `embedder` records with the final allocated `task_id`, and merges across runs (`run_id`) in `reports/artifacts/<task_id>/usage_trace.json` instead of overwriting prior runs.
+  - Run `.venv/bin/python scripts/bedrock_cost_report.py --days 7 --include-credits` to auto-discover all Bedrock-related Cost Explorer services (`Amazon Bedrock`, `Amazon Bedrock Service`, `Amazon Bedrock AgentCore`, and Marketplace Bedrock services via `ce:GetDimensionValues`), print `UsageQuantity` + effective `$/1M` rates, and compare Pre-Credit `Usage` vs. `Credits Applied` and `Net Invoice`.
+- **Live-Run Loop Hardening (`agents/logging_middleware.py`, `agents/aws_task_validator.py`, `workflow/idea_generator.py`)**:
+  - **Pre-Write Research Cap**: Generator (`max_tool_calls=75`, `max_pre_write_research_calls=18`) and Fixer (`max_tool_calls=60`, `max_pre_write_research_calls=16`) cap pre-write read/search calls so parallel-reading reasoning models switch cleanly to `write_file` instead of exhausting their tool budget before authoring files (post-write reads unlock immediately after the first `write_file`).
+  - **`__init__.py` Static Guard (`_validate_init_py`)**: Rejects executable statements or bare placeholder identifiers (such as `PLACEHOLDER`) in `__init__.py` at `$0` before pytest collection.
+  - **Idea Rotation & Feasibility Gate**: Resets `idea_agent` history and tool-guard hooks before every attempt (`_reset_idea_agent_between_attempts`), runs `idea` at `STRANDS_IDEA_TEMPERATURE=0.5`, rotates away from recently attempted/duplicated services across iterations and attempts, and rejects unfeasible Learner Lab topics (ACM public certificates, API Gateway Custom Domains, Route53 Hosted Zones) before Generator runs.
 - **Mandatory Negative Near-Miss Verification (`wrong_answer.cfn.yaml`, `ENABLE_WRONG_ANSWER_CHECK=true`)**:
   - In addition to verifying `test_05_check.py` fails (and `test_06_cleanup.py` still passes) when `SKIP_ANSWER_TESTS=True`, every generated task **must** include a deployable near-miss `wrong_answer.cfn.yaml` (same resource names/types, intentionally wrong property).
   - The static validator requires `wrong_answer.cfn.yaml` to exist, pass `cfn-lint`/Academy/portability checks, and differ from `answer.cfn.yaml`; the runtime runner then deploys `wrong_answer.cfn.yaml` (`ANSWER_TEMPLATE_FILE=wrong_answer.cfn.yaml`) and asserts `test_03_answer.py` **PASSES**, `test_05_check.py` **FAILS**, and `test_06_cleanup.py` **PASSES**—routing weak graders automatically to the Fixer.
@@ -65,7 +85,7 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
   - `test_05_check.py` must pass `region_name=json_input['aws_region']`, read task variables from `json_input`, contain non-trivial assertions, verify live AWS resources directly with `boto3`, and must **not** depend on `answer_stack_name` (unless the task explicitly targets CloudFormation).
   - Supports all **3 task archetypes** (`create`, `modify`, `debug`): for `modify` and `debug`, `session.json` sets `"answer_mode": "update_setup"` and `"task_type"`, `setup.cfn.yaml` pre-creates misconfigured/broken initial resources (verified ready by `test_02_ready.py`), `answer.cfn.yaml` updates `setup.cfn.yaml` cleanly, and `debug` tasks may include `test_04_challenge.py` (live workload/trigger before `test_05_check.py`, using optional `challenge_*` session variables excluded from student `instruction.md` checks).
 - **AWS Academy Learner Lab Policy (`agents/academy_policy.py`)**:
-  - Encodes `VocLabPolicy1`, `VocLabPolicy2`, and `VocLabPolicy3`: restricts regions to `us-east-1` / `us-west-2`; requires reference CFN templates to pass IAM roles/profiles via `Parameter LabRoleArn` / `Parameter LabInstanceProfileName` (`Default: LabInstanceProfile`); forbids restricted CFN types (`AWS::IAM::User/Group/Role/Policy/InstanceProfile`, `AWS::Organizations::*`, `EC2Fleet`/`SpotFleet`, `Route53::HostedZone`, `KMS::Key`, `VPNConnection`); blocks CodeBuild, S3 Object Lock (`ObjectLockEnabled`), EC2 spot/cluster placement/non-default tenancy, oversized EC2/RDS instances, EBS `>100 GB` or PIOPS, ASG `>4`, non-lowercase RDS engines, CloudTrail CloudWatch logs, and S3 Glacier vault locks.
+  - Encodes `VocLabPolicy1`, `VocLabPolicy2`, and `VocLabPolicy3`: restricts regions to `us-east-1` / `us-west-2`; requires reference CFN templates to pass IAM roles/profiles via `Parameter LabRoleArn` / `Parameter LabInstanceProfileName` (`Default: LabInstanceProfile`); forbids restricted CFN types (`AWS::IAM::User/Group/Role/Policy/InstanceProfile`, `AWS::Organizations::*`, `EC2Fleet`/`SpotFleet`, `Route53::HostedZone`, `CertificateManager::Certificate`, `ApiGateway::DomainName`, `ApiGatewayV2::DomainName`, `KMS::Key`, `VPNConnection`); blocks CodeBuild, S3 Object Lock (`ObjectLockEnabled`), EC2 spot/cluster placement/non-default tenancy, oversized EC2/RDS instances, EBS `>100 GB` or PIOPS, ASG `>4`, non-lowercase RDS engines, CloudTrail CloudWatch logs, and S3 Glacier vault locks.
 
 ## 4-Layer Memory, Deduplication & Self-Improving Learning Loop (`agents/task_dedup.py`, `agents/task_lessons.py`)
 
@@ -84,10 +104,10 @@ Switch target repositories in `.env` via `AWS_RULE_TESTS_ROOT`, `AWS_RULE_PYTEST
 | Variable | Purpose |
 |---|---|
 | `STRANDS_AWS_PROFILE` / `STRANDS_AWS_REGION` | Account A Bedrock profile and region |
-| `STRANDS_IDEA_MODEL_ID` / `STRANDS_IDEA_MAX_TOKENS` | Idea agent model (`us.amazon.nova-2-lite-v1:0`, `4096`) |
-| `STRANDS_GENERATOR_MODEL_ID` / `STRANDS_GENERATOR_MAX_TOKENS` | Generator agent model (`qwen.qwen3-coder-next`, `8192`) |
-| `STRANDS_FIXER_MODEL_ID` / `STRANDS_FIXER_MAX_TOKENS` | Fixer agent model (`us.moonshotai.kimi-k3`, `12000`) |
-| `STRANDS_REVIEWER_MODEL_ID` / `STRANDS_REVIEWER_MAX_TOKENS` | Isolated Fairness Reviewer model (`us.moonshotai.kimi-k3`, `8192`) |
+| `STRANDS_IDEA_MODEL_ID` / `STRANDS_IDEA_MAX_TOKENS` / `STRANDS_IDEA_TEMPERATURE` | Idea agent model (`us.amazon.nova-2-lite-v1:0`, `4096`, temp `0.5`) |
+| `STRANDS_GENERATOR_MODEL_ID` / `STRANDS_GENERATOR_MAX_TOKENS` | Generator agent model (`global.amazon.ergo-1.0`, `32768`) |
+| `STRANDS_FIXER_MODEL_ID` / `STRANDS_FIXER_MAX_TOKENS` | Fixer agent model (`global.amazon.ergo-1.0`, `32768`) |
+| `STRANDS_REVIEWER_MODEL_ID` / `STRANDS_REVIEWER_MAX_TOKENS` | Isolated Fairness Reviewer model (`global.amazon.ergo-1.0`, `32768`) |
 | `STRANDS_EMBEDDING_MODEL_ID` | Bedrock embedding model (`amazon.titan-embed-text-v2:0`) |
 | `ENABLE_AWS_KNOWLEDGE_MCP` / `ENABLE_FAIRNESS_REVIEW` / `ENABLE_WRONG_ANSWER_CHECK` | Feature toggles (`true`/`false`) for AWS Knowledge MCP docs, isolated fairness review, and `wrong_answer.cfn.yaml` negative testing |
 | `ENABLE_AGENT_SKILLS` / `AWS_SKILLS_DIRS` / `AWS_OFFICIAL_SKILLS` | Toggle portable Strands `AgentSkills` (`true`/`false`), optional search directories, and optional official AWS skill allowlist override |
@@ -111,7 +131,7 @@ cp awsTestConfig.example.json awsTestConfig.json
 # Optional (recommended on a fresh machine): fetch curated official AWS skills into .aws-skills/
 .venv/bin/python scripts/sync_aws_skills.py
 
-# Offline unit tests in builder repo (172 offline tests)
+# Offline unit tests in builder repo (183 offline tests)
 .venv/bin/pytest -v
 
 # Offline static CFN + portability tests in target rule repo (zero AWS credentials needed)
@@ -132,7 +152,7 @@ OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318 \
 OTEL_SERVICE_NAME=aws-game-rule-builder \
 .venv/bin/python workflow.py --iterations 20 --max-retries 3 --max-cost-usd 50 --stop-file .workflow-stop
 
-# Or steer Nova 2 Lite + Qwen3 Coder toward specific course topics (e.g., VPC, Subnets & NACLs)
+# Or steer Nova 2 Lite + Amazon Ergo 1.0 toward specific course topics (e.g., VPC, Subnets & NACLs)
 .venv/bin/python workflow.py --iterations 5 --max-cost-usd 5 \
   --direction "AWS VPC networking labs: public/private subnets, route tables, and stateless Network ACL (NACL) rules" \
   --services vpc,subnet,nacl,route-table \
@@ -142,8 +162,8 @@ OTEL_SERVICE_NAME=aws-game-rule-builder \
 cat ../aws-game-rule-private/reports/live_progress.json
 tail -f ../aws-game-rule-private/reports/trace_events.jsonl
 
-# Query Account A AWS Cost Explorer for billed Amazon Bedrock spend
-.venv/bin/python scripts/bedrock_cost_report.py --days 7
+# Query Account A AWS Cost Explorer for billed Amazon Bedrock spend (add --include-credits for Usage vs Credit/Net)
+.venv/bin/python scripts/bedrock_cost_report.py --days 7 --include-credits
 ```
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the detailed pipeline architecture, [docs/ADR_STRANDS_HARNESS_VS_SDK.md](docs/ADR_STRANDS_HARNESS_VS_SDK.md) for why the Python workflow uses `strands.Agent` + `ContextOffloader` instead of `strands-harness` (`create_harness()`), and [docs/AWS_ACADEMY_CONSTRAINTS_AND_MIGRATION.md](docs/AWS_ACADEMY_CONSTRAINTS_AND_MIGRATION.md) for the complete inventory of AWS Academy Learner Lab assumptions and the roadmap for migrating to standard or sandbox AWS accounts.

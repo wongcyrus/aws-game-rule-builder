@@ -62,19 +62,21 @@ def _cand(
 # --- Finding #1: Budget cap on unpriced models, Pricing API 1M units, AwsConnectivityError spend ---
 
 
-def test_merge_fallback_rates_prices_claude_and_unknown_models_conservatively() -> None:
+def test_merge_fallback_rates_fails_fast_on_unknown_models_and_strict_tracker_blocks_unpriced() -> None:
     merged = merge_fallback_rates(
         {},
         [
             "us.anthropic.claude-sonnet-4-20250514-v1:0",
-            "custom.brand-new-model-v1:0",
+            "global.amazon.ergo-1.0",
         ],
     )
     assert merged["us.anthropic.claude-sonnet-4-20250514-v1:0"].input_per_1m == 3.0
-    assert merged["custom.brand-new-model-v1:0"].source == "fallback-conservative"
-    assert merged["custom.brand-new-model-v1:0"].output_per_1m > 0
+    assert merged["global.amazon.ergo-1.0"].input_per_1m == 1.0
 
-    # Even a bare UsageTracker with empty price_per_million must not silently count tokens as $0 in budget checks
+    with pytest.raises(RuntimeError, match="No static fallback pricing"):
+        merge_fallback_rates({}, ["custom.brand-new-model-v1:0"])
+
+    # Strict UsageTracker must fail fast on unpriced models rather than silently inventing rates
     tracker = UsageTracker(price_per_million={})
     fake_res = SimpleNamespace(
         metrics=SimpleNamespace(
@@ -84,7 +86,19 @@ def test_merge_fallback_rates_prices_claude_and_unknown_models_conservatively() 
             )
         )
     )
-    tracker.record_agent_result(
+    with pytest.raises(RuntimeError, match="Unpriced Bedrock model"):
+        tracker.record_agent_result(
+            task_id="001_test",
+            role="generator",
+            phase="generate",
+            attempt=1,
+            model_id="custom.brand-new-model-v1:0",
+            result=fake_res,
+        )
+
+    # Even with strict_pricing=False, budget enforcement fails fast on unpriced billed tokens
+    non_strict = UsageTracker(price_per_million={}, strict_pricing=False)
+    non_strict.record_agent_result(
         task_id="001_test",
         role="generator",
         phase="generate",
@@ -92,11 +106,10 @@ def test_merge_fallback_rates_prices_claude_and_unknown_models_conservatively() 
         model_id="custom.brand-new-model-v1:0",
         result=fake_res,
     )
-    assert tracker.budget_usd_subtotal() > 1.0
-    with pytest.raises(BudgetExceededError):
+    with pytest.raises(RuntimeError, match="Cannot enforce budget"):
         runner._check_budget_limit(
             prior_workflow_usd=0.0,
-            usage_tracker=tracker,
+            usage_tracker=non_strict,
             max_cost_usd=1.0,
             stage="test",
         )
@@ -454,7 +467,7 @@ def test_run_workflow_cleans_up_and_marks_interrupted_on_keyboard_interrupt(
     paths.game_root.mkdir(parents=True)
     monkeypatch.setattr(runner, "PATHS", paths)
     monkeypatch.setattr(runner, "setup_strands_telemetry", lambda: False)
-    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda *a, **kw: {})
+    monkeypatch.setattr(runner, "load_bedrock_price_table", lambda mids, **kw: merge_fallback_rates({}, mids))
     monkeypatch.setattr(runner, "run_aws_preflight_check", lambda: AwsPreflightInfo("111122223333", "arn", "us-east-1", "arn:role"))
     monkeypatch.setattr(runner, "list_active_game_stacks", lambda prefix="aws-game-": [])
     cleanup_called = {"n": 0}

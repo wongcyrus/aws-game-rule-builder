@@ -14,6 +14,20 @@ from strands.hooks import (
 )
 
 _MUTATING_TOOLS = frozenset({"write_file", "edit_file", "create_directory", "move_file"})
+_WRITE_FILE_TOOLS = frozenset({"write_file", "edit_file"})
+_RESEARCH_TOOLS = frozenset(
+    {
+        "list_directory",
+        "search_files",
+        "read_file",
+        "read_text_file",
+        "read_multiple_files",
+        "directory_tree",
+        "get_file_info",
+        "aws___search_documentation",
+        "aws___read_documentation",
+    }
+)
 _STATE_SENSITIVE_READ_TOOLS = frozenset(
     {
         "validate_cfn_local",
@@ -57,12 +71,17 @@ class LoggingToolHooks(HookProvider):
         *,
         max_tool_calls: int = 25,
         max_identical_calls: int = 2,
+        max_pre_write_research_calls: int | None = None,
         event_callback: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self.logger = logger or logging.getLogger(__name__)
         self.max_tool_calls = max_tool_calls
         self.max_identical_calls = max_identical_calls
+        self.max_pre_write_research_calls = max_pre_write_research_calls
         self._call_count = 0
+        self._write_calls = 0
+        self._pre_write_research_calls = 0
+        self._research_cap_hits = 0
         self._consecutive_blocked = 0
         self._budget_exhausted = False
         self._signature_counts: Counter[tuple[str, str]] = Counter()
@@ -85,6 +104,9 @@ class LoggingToolHooks(HookProvider):
     def reset_turn_counters(self) -> None:
         """Reset per-turn tool invocation counters before an agent run."""
         self._call_count = 0
+        self._write_calls = 0
+        self._pre_write_research_calls = 0
+        self._research_cap_hits = 0
         self._consecutive_blocked = 0
         self._budget_exhausted = False
         self._signature_counts.clear()
@@ -120,6 +142,27 @@ class LoggingToolHooks(HookProvider):
             self.logger.warning("[TOOL GUARD] %s blocked: max_tool_calls exceeded", tool_name)
             return
 
+        if (
+            self.max_pre_write_research_calls is not None
+            and self._write_calls == 0
+            and tool_name in _RESEARCH_TOOLS
+        ):
+            if self._pre_write_research_calls >= self.max_pre_write_research_calls:
+                self._research_cap_hits += 1
+                if self._research_cap_hits >= 12:
+                    self._budget_exhausted = True
+                event.cancel_tool = (
+                    f"Research budget reached ({self.max_pre_write_research_calls} read/search calls "
+                    "with 0 files written). STOP reading/searching and call write_file NOW to create/update the task files."
+                )
+                self.logger.warning(
+                    "[TOOL GUARD] %s blocked: pre-write research cap (%d) exceeded",
+                    tool_name,
+                    self.max_pre_write_research_calls,
+                )
+                return
+            self._pre_write_research_calls += 1
+
         if _is_noop_edit_file(tool_name, tool_input):
             self._consecutive_blocked += 1
             if self._consecutive_blocked >= 3:
@@ -143,6 +186,8 @@ class LoggingToolHooks(HookProvider):
             self.logger.warning("[TOOL GUARD] %s blocked: repeated identical call", tool_name)
             return
 
+        if tool_name in _WRITE_FILE_TOOLS:
+            self._write_calls += 1
         self._consecutive_blocked = 0
         self.logger.info("[TOOL START] %s input=%s", tool_name, _truncate(tool_input))
         self._emit_event(
